@@ -491,6 +491,30 @@ public struct ProjectSnapshots: Sendable {
         return restored
     }
 
+    /// One part (hunk) of a scope's change, for picking by number (`/diff parts`, `/diff revert N`).
+    public struct Part: Sendable {
+        public var change: Change
+        public var hunk: [Substring]
+        /// Only a modified file that hasn't changed since the scope's end can be reverted a part at a time (its parts are
+        /// the ones shown); a new, deleted or renamed file reverts whole.
+        public var revertable: Bool
+    }
+
+    /// Every part of a scope's change, file by file in the order `changes` lists them, with the snapshot to revert
+    /// against; nil without snapshots for the scope.
+    public func parts(session: UUID, scope: Scope) async throws -> (from: String, parts: [Part])? {
+        let list = try await list(session: session)
+        guard let range = Self.range(list, scope) else { return nil }
+        var out: [Part] = []
+        for c in try await changes(session: session, from: range.from.commit, to: range.to?.commit) where c.kind == .modified {
+            let text = try await patch(session: session, from: range.from.commit, to: range.to?.commit, change: c)
+            var current = true
+            if let end = range.to { current = try await unchanged(c.path, since: end.commit) }
+            out += UnifiedDiff.split(text).hunks.map { Part(change: c, hunk: $0, revertable: current) }
+        }
+        return (range.from.commit, out)
+    }
+
     /// Undoes one hunk of a file's change since `from`: the hunk shown (its lines), found again by its content in the
     /// change as it is now (an index went stale when the file changed after the view was drawn, and reverted another
     /// hunk, perhaps the user's own edit). Fails, changing nothing, when it isn't there any more.
@@ -609,7 +633,7 @@ public struct ProjectSnapshots: Sendable {
     static func git(_ arguments: [String], cwd: URL, environment: [String: String], input: Data? = nil,
                     okStatuses: Set<Int32> = [0]) async throws -> Data {
         try await withCheckedThrowingContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
+            OwnThread.run {
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
                 p.arguments = GitRepo.safeConfig + arguments
@@ -623,7 +647,7 @@ public struct ProjectSnapshots: Sendable {
                 do { exited = try p.startWithExitSignal() } catch { cont.resume(throwing: error); return }
                 if let input {
                     let w = inp.inputForChild
-                    DispatchQueue.global().async { try? w.write(contentsOf: input); try? w.close() }
+                    OwnThread.run { try? w.write(contentsOf: input); try? w.close() }
                 }
                 let stderr = PipeDrain(err.fileHandleForReading)
                 let data = out.fileHandleForReading.readDataToEndOfFile()
@@ -645,10 +669,18 @@ public struct ProjectSnapshots: Sendable {
 
 /// Hunks of a unified diff.
 public enum UnifiedDiff {
+    /// A diff's lines, split at each "\n" whatever comes before it. Splitting the String on "\n" misses CRLF lines,
+    /// since Swift reads "\r\n" as one character: a CRLF file's diff became one hunk, so reverting a part reverted every
+    /// change, and a "diff --git" header after a CRLF line went unseen. The "\r" stays on its line, so joining with
+    /// "\n" gives the diff back as it was.
+    public static func lines(_ patch: String) -> [Substring] {
+        patch.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false).map { Substring($0) }
+    }
+
     /// The file header and the hunks of a one-file diff.
     public static func split(_ patch: String) -> (header: [Substring], hunks: [[Substring]]) {
         var header: [Substring] = [], hunks: [[Substring]] = []
-        for line in patch.split(separator: "\n", omittingEmptySubsequences: false) {
+        for line in lines(patch) {
             if line.hasPrefix("@@") { hunks.append([line]) }
             else if hunks.isEmpty { header.append(line) }
             else { hunks[hunks.count - 1].append(line) }
@@ -663,7 +695,7 @@ public enum UnifiedDiff {
         guard !patterns.isEmpty, !patch.isEmpty else { return (patch, []) }
         let rule = WithheldFiles(patterns: patterns, host: "")
         var kept: [Substring] = [], dropped: [String] = [], skipping = false
-        for line in patch.split(separator: "\n", omittingEmptySubsequences: false) {
+        for line in lines(patch) {
             if line.hasPrefix("diff --git ") {
                 // "diff --git a/X b/Y": both sides count (a rename into or out of a secret).
                 let rest = line.dropFirst("diff --git ".count)

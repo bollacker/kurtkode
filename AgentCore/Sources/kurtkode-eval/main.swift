@@ -12,12 +12,16 @@ kurtkode-eval: run agent scenarios against models and report how they do.
   swift run kurtkode-eval --switch 'lmstudio:A>lmstudio:B' --scenarios fix-tests [--switch-after 3]
   swift run kurtkode-eval --list
   ... [--max-cost 2]   stop starting trials once the run has spent this many USD
+  ... [--context-style summary|handoff]   U14's gate: at the context threshold, a summary with recent messages kept
+                                (default), or a handoff with nothing kept but the files it names
   ... [--skills builtin|none]   bank runs: general agents get kurtkode's built-in skills, as in sessions (default none)
   ... [--own-cost]   the cap counts only this process's runs, not the key's usage (other processes share the key)
   ... [--key-limit 1234.5]   stop starting runs once a key's total usage, as its server reports it, reaches this
   ... [--sandbox fullAuto|always|never]   when commands run in the sandbox (default: fullAuto, as the app)
   ... [--endpoint proxy=http://127.0.0.1:18080/v1]   an extra OpenAI-compatible endpoint for this run (no key)
   ... [--fallback endpoint:model]   where a turn goes when the server loses the model's tool call
+  ... [--worker endpoint:model] [--routing off|alternate|follow-through|checked|hand-off]   a cheaper model that takes some
+      of each run's steps on the same conversation (routing follow-through when left out; I8_ROUTING_PLAN.md)
   ... [--providers-ignore A,B]   OpenRouter providers never to use (the profile's provider preferences otherwise)
   ... [--key-from openrouter]   --endpoint servers use that saved endpoint's key (a proxy in front of it)
   ... [--prompt-style NAME]   the system prompt's working rules: detailed, lean, or a style-NAME.md template
@@ -54,6 +58,10 @@ kurtkode-eval: run agent scenarios against models and report how they do.
       The live cascade: each task a main run on CHEAP in a CLI session (the project's tests named, as 11b runs them);
       when the session offers escalation, the offer is taken and STRONG picks up through the product's hand-over.
       Gold after each stage; one run.json per task and trial in SET.
+  swift run kurtkode-eval --bank IDS --models M [--worker E:M --routing POLICY] --chain --record SET [--trials N] [--max-cost USD]
+      A chain (I8_ROUTING_PLAN.md): the tasks in the order given, in one CLI session on M, each on its own snapshot
+      laid into the one project folder, so the context carries the earlier tasks. Gold after each task; one
+      chain.json per trial in SET.
   swift run kurtkode-eval --regold SET [--degrade]   score stored runs again with the current gold (no model runs)
   swift run kurtkode-eval --retry-sim SET [--out FILE.jsonl]   the D3 retry trigger on stored runs, with citations
   swift run kurtkode-eval --review-sim SET --reviewers E:M,… [--per-group 12] [--out ROWS.jsonl] [--max-cost USD]
@@ -100,9 +108,13 @@ struct Options {
     var extraEndpoints: [Endpoint] = []
     var sandbox = SandboxUse.fullAuto
     var fallback: String?
+    var worker: String?
+    var routing: StepRouting?
     var promptStyle: PromptStyle?
     var promptDir: URL?
     var skills = false
+    /// U14's gate: what replaces the start of a run at the context threshold.
+    var contextStyle = ContextStyle.summary
     var providersIgnore: [String]?
     /// The saved endpoint whose key the --endpoint servers send (read like any key: env, else Keychain).
     var keyFrom: String?
@@ -116,6 +128,8 @@ struct Options {
     var cascade: String?
     /// --regold-cascade SET: gold again for a cascade store's runs that failed, from their saved diffs.
     var regoldCascade: String?
+    /// --chain with --bank, --record and one --models: the tasks in a row in one session (Chain.swift).
+    var chain = false
     var judgeSet: String?
     var reportSet: String?
     var regoldSet: String?
@@ -184,6 +198,10 @@ func parse() -> Options {
             }
         case "--list": o.list = true
         case "--fallback": o.fallback = value()
+        case "--worker": o.worker = value()
+        case "--routing":
+            guard let r = StepRouting(rawValue: value()) else { print("--routing takes off, alternate, follow-through, checked or hand-off"); exit(2) }
+            o.routing = r
         case "--prompt-style":
             guard let s = PromptStyle(rawValue: value()) else { print("--prompt-style wants a style name (detailed, lean, …)"); exit(2) }
             o.promptStyle = s
@@ -194,6 +212,9 @@ func parse() -> Options {
             case "none": o.skills = false
             default: print("--skills wants builtin or none"); exit(2)
             }
+        case "--context-style":
+            guard let style = ContextStyle(rawValue: value()) else { print("--context-style wants summary or handoff"); exit(2) }
+            o.contextStyle = style
         case "--providers-ignore": o.providersIgnore = value().split(separator: ",").map(String.init)
         case "--key-from": o.keyFrom = value()
         case "--subagents":
@@ -209,6 +230,7 @@ func parse() -> Options {
         case "--record": o.record = value()
         case "--cascade": o.cascade = value()
         case "--regold-cascade": o.regoldCascade = value()
+        case "--chain": o.chain = true
         case "--judge": o.judgeSet = value()
         case "--report": o.reportSet = value()
         case "--regold": o.regoldSet = value()
@@ -479,6 +501,8 @@ let currentCommit: String = {
 let configFingerprint = "context=\(opts.context) max-tokens=\(opts.maxTokens ?? 4096) skills=\(opts.skills) "
     + "style=\(opts.promptStyle?.rawValue ?? "auto") prompt-dir=\(opts.promptDir?.path ?? "-") sandbox=\(opts.sandbox) "
     + "providers-ignore=\(opts.providersIgnore?.joined(separator: ",") ?? "-") no-train=\(opts.noTrain)"
+    + (opts.contextStyle == .summary ? "" : " context-style=\(opts.contextStyle.rawValue)")
+    + (opts.worker.map { " worker=\($0) routing=\((opts.routing ?? .followThrough).rawValue)" } ?? "")
 
 if let set = opts.judgeSet {
     let store = runStore(set)
@@ -542,6 +566,7 @@ func target(_ given: String) -> ModelTarget {
     t.promptStyle = opts.promptStyle
     t.promptDir = opts.promptDir
     t.skills = opts.skills
+    t.contextStyle = opts.contextStyle
     if let ignore = opts.providersIgnore { t.profile.providers = ProviderRouting(ignore: ignore) }
     if off { t.reasoning = ["enabled": false] }
     // Only providers that don't train on prompts, and that take every parameter sent (tools).
@@ -556,6 +581,13 @@ func target(_ given: String) -> ModelTarget {
         let (fe, fm) = parts.count == 2 ? (parts[0], parts[1]) : ("lmstudio", parts[0])
         guard let f = endpoint(named: fe) else { print("no endpoint named \(fe) for --fallback"); exit(2) }
         t.fallback = .init(endpoint: f, model: fm, apiKey: apiKey(for: f))
+    }
+    if let spec = opts.worker {
+        let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
+        let (we, wm) = parts.count == 2 ? (parts[0], parts[1]) : ("lmstudio", parts[0])
+        guard let w = endpoint(named: we) else { print("no endpoint named \(we) for --worker"); exit(2) }
+        t.worker = .init(endpoint: w, model: wm, apiKey: apiKey(for: w))
+        t.routing = opts.routing ?? .followThrough
     }
     return t
 }
@@ -675,6 +707,57 @@ func overBudget(_ done: [TrialResult]) async -> Bool {
     let spent = opts.ownCost ? reported : max(await spend.total(), reported)
     if spent >= cap { print("  spend $\(fmt(spent, 4)) reached the $\(fmt(cap, 2)) cap; not starting more trials") }
     return spent >= cap
+}
+// A chain (I8_ROUTING_PLAN.md "Measurement"): the --bank tasks in the order given, in one CLI session on the one
+// --models target (and its --worker), each task on its own snapshot.
+if opts.chain, let ids = opts.bank, let set = opts.record {
+    if !TaskBank.unknown(ids).isEmpty { print("no bank tasks named \(TaskBank.unknown(ids).joined(separator: ", ")) (see --list)"); exit(2) }
+    let named = TaskBank.named(ids)
+    let tasks = ids.compactMap { id in named.first { $0.id == id } }
+    guard let main = targets.first, targets.count == 1, tasks.count >= 2 else { print("--chain needs one --models target and two or more bank tasks"); exit(2) }
+    // The arm is in the name: a set may hold one chain of several arms.
+    let name = "\(tasks[0].id)-\(tasks[tasks.count - 1].id)-\(main.model)" + (main.worker.map { "-\(main.routing.rawValue)-\($0.model)" } ?? "")
+    let root = runStore(set).root
+    try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let support = URL(fileURLWithPath: NSHomeDirectory()).appending(path: ".Trash/kurtkode-test-chain-\(UUID().uuidString.prefix(8))")
+    let userSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "kurtkode")
+    do { try Chain.makeSupport(at: support, userSupport: userSupport) }
+    catch { print("chain setup failed: \(error)"); exit(1) }
+    @Sendable func folder(_ trial: Int) -> URL { root.appending(path: "\(name)__t\(trial)") }
+    let todo = (1...opts.trials).filter { !FileManager.default.fileExists(atPath: folder($0).appending(path: "chain.json").path) }
+    print("kurtkode-eval chain \(name): \(main.label)" + (main.worker.map { " + worker \($0.endpoint.name):\($0.model) (\(main.routing.rawValue))" } ?? "")
+          + ", \(todo.count) chains to record into \(root.path); sessions in \(support.path)")
+    final class Tally: @unchecked Sendable { let lock = NSLock(); var spent = 0.0, inFlight = 0, n = 0, capped = false }
+    let tally = Tally()
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    enc.dateEncodingStrategy = .iso8601
+    await forEach(todo, limit: max(1, opts.parallelRemote)) { trial in
+        // Each chain in flight is expected to cost what the chains so far did on average (or $1 a task before any).
+        let over: Bool = tally.lock.withLock {
+            guard let cap = opts.maxCost else { return false }
+            let mean = tally.n > 0 ? tally.spent / Double(tally.n) : Double(tasks.count)
+            if tally.capped || tally.spent + mean * Double(tally.inFlight + 1) > cap { tally.capped = true; return true }
+            tally.inFlight += 1
+            return false
+        }
+        if over { return }
+        let r = await Chain.run(tasks, name: name, main: main, trial: trial, support: support, commit: currentCommit,
+                                contextLength: opts.context, maxTokens: opts.maxTokens ?? 16_384, log: { print($0) })
+        let line: String = tally.lock.withLock {
+            tally.inFlight -= 1
+            tally.spent += r.listPrice
+            tally.n += 1
+            return "  [\(tally.n)/\(todo.count), $\(fmt(tally.spent, 2))] "
+        }
+        let f = folder(trial)
+        try? FileManager.default.createDirectory(at: f, withIntermediateDirectories: true)
+        if let data = try? enc.encode(r) { try? data.write(to: f.appending(path: "chain.json"), options: .atomic) }
+        print(line + "\(name) #\(trial): " + (r.infra.map { "INFRA (\($0.prefix(100))) " } ?? "")
+              + "\(r.passed)/\(tasks.count) passed, $\(fmt(r.listPrice, 4))")
+    }
+    if tally.capped { print("  spending cap $\(fmt(opts.maxCost ?? 0, 2)) reached: not every chain started") }
+    exit(0)
 }
 // The live cascade (REAL_TASKS_PLAN.md "Cascade, live"): each task a main run on the one --models target in a CLI
 // session; when the session offers escalation, the offer is taken and --cascade's model picks the request up.

@@ -103,9 +103,11 @@ struct TaskChangesPane: View {
             .fixedSize()
             Spacer()
             if busy || controller.reviewing { ProgressView().controlSize(.small) }
-            Button("Review") { controller.startReview(scope) }
+            Button("Review") {
+                if case .git(let base) = basis { controller.startReview(.git(base)) } else { controller.startReview(.snapshots(scope)) }
+            }
                 .buttonStyle(.borderless)
-                .disabled(controller.reviewing || controller.isGenerating || changes?.isEmpty != false || usingGit)
+                .disabled(controller.reviewing || controller.isGenerating || changes?.isEmpty != false)
                 .help("Have another vendor's model from the pool review this change")
             Button { Task { await refresh() } } label: { Image(systemName: "arrow.clockwise") }
                 .buttonStyle(.borderless).help("Refresh")
@@ -259,20 +261,46 @@ struct TaskChangesPane: View {
         if parts.isEmpty {
             Text(c.additions == nil ? "Binary file." : "No text changes.").font(.caption).foregroundStyle(.secondary)
         } else {
+            let keys = parts.map { ChatController.partKey(c.path, $0) }
+            let kept = keys.filter { controller.keptParts.contains($0) }.count
             VStack(alignment: .leading, spacing: 4) {
                 if !usingGit, changedSince.contains(c.path) {
                     Text("Changed again since then: revert the whole file, or look at it in the Session view.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                // Keep marks a part as reviewed (USABILITY_PLAN.md U10): it folds to its header, and comes back if it changes.
+                HStack {
+                    Text(kept == 0 ? "\(parts.count) part\(parts.count == 1 ? "" : "s")" : "\(kept) of \(parts.count) part\(parts.count == 1 ? "" : "s") kept")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    if kept < parts.count {
+                        Button("Keep All") { controller.keptParts.formUnion(keys) }.buttonStyle(.borderless).font(.caption)
+                    }
+                }
                 ForEach(Array(parts.enumerated()), id: \.offset) { i, lines in
-                    VStack(alignment: .trailing, spacing: 2) {
-                        if !usingGit, parts.count > 1, !changedSince.contains(c.path), c.kind == .modified {
-                            Button("Revert This Part") { revertHunk(c, lines) }
-                                .buttonStyle(.borderless).font(.caption)
-                                .disabled(controller.isGenerating || busy)
+                    if controller.keptParts.contains(keys[i]) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle").foregroundStyle(.green)
+                            Text("Kept · " + String(lines.first ?? "")).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.tail)
+                            Spacer()
+                            Button("Undo") { controller.keptParts.remove(keys[i]) }.buttonStyle(.borderless).font(.caption)
                         }
-                        ReviewHunk(controller: controller, path: c.path, lines: lines, maxHeight: 220) { line in
-                            if let root = controller.workspace?.root { app.openInEditor(root.appending(path: c.path), line: line) }
+                    } else {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            HStack(spacing: 12) {
+                                Button("Keep") { controller.keptParts.insert(keys[i]) }
+                                    .buttonStyle(.borderless).font(.caption)
+                                    .help("Mark this part as reviewed")
+                                if !usingGit, parts.count > 1, !changedSince.contains(c.path), c.kind == .modified {
+                                    Button("Revert This Part") { revertHunk(c, lines) }
+                                        .buttonStyle(.borderless).font(.caption)
+                                        .disabled(controller.isGenerating || busy)
+                                }
+                            }
+                            ReviewHunk(controller: controller, path: c.path, lines: lines, maxHeight: 220) { line in
+                                if let root = controller.workspace?.root { app.openInEditor(root.appending(path: c.path), line: line) }
+                            }
                         }
                     }
                 }
@@ -435,7 +463,8 @@ struct ReviewHunk: View {
                 } else { Color.clear }
             }
             .frame(width: 16)
-            Text(line.isEmpty ? " " : String(line))
+            // A CRLF file's lines keep their "\r" (`UnifiedDiff.lines`); it isn't drawn.
+            Text(line.isEmpty || line == "\r" ? " " : String(line.hasSuffix("\r") ? line.dropLast() : line))
                 .font(.caption.monospaced())
                 .foregroundStyle(line.hasPrefix("@@") ? Color.blue : .primary)
                 .fixedSize()

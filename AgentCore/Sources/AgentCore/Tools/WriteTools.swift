@@ -83,6 +83,9 @@ public struct EditFileTool: Tool {
         let relative: String
         let before: String
         let after: String
+        /// What the diff shows: the file's text, or for a notebook its cells (`Notebook.view`).
+        var shownBefore: String
+        var shownAfter: String
         let count: Int
         /// What the model should know about how its text was matched (a loose match).
         let notes: [String]
@@ -98,7 +101,10 @@ public struct EditFileTool: Tool {
         try context.reads?.check(url, path: path)
         let data = try Data(contentsOf: url)
         if looksBinary(data) { throw ToolFailure("\(path) is a binary file") }
-        guard let before = String(data: data, encoding: .utf8) else { throw ToolFailure(notUTF8(path)) }
+        guard let raw = String(data: data, encoding: .utf8) else { throw ToolFailure(notUTF8(path)) }
+        // A notebook is edited as the cells read_file shows (U18), and written back as its JSON.
+        let notebook = url.pathExtension.lowercased() == "ipynb" ? Notebook.parse(raw) : nil
+        let before = notebook.map(Notebook.view) ?? raw
         let edits = Self.edits(args)
         guard !edits.isEmpty else { throw ToolFailure("missing required argument \"old_string\" (or \"edits\")") }
         var text = before
@@ -115,7 +121,17 @@ public struct EditFileTool: Tool {
                 throw ToolFailure(which + f.message + (edits.count > 1 ? " Nothing was changed." : ""))
             }
         }
-        return Plan(url: url, relative: context.workspace.relative(url), before: before, after: text, count: count, notes: notes)
+        if let notebook {
+            let json = try Notebook.apply(text, to: notebook)
+            if !notebook.canonical {
+                notes.append("the notebook's JSON was written as Jupyter writes it (keys sorted, its indent), so lines you "
+                             + "didn't edit may have changed too")
+            }
+            return Plan(url: url, relative: context.workspace.relative(url), before: raw, after: json, shownBefore: before,
+                        shownAfter: text, count: count, notes: notes)
+        }
+        return Plan(url: url, relative: context.workspace.relative(url), before: before, after: text, shownBefore: before,
+                    shownAfter: text, count: count, notes: notes)
     }
 
     /// One replacement: exact first, then (for whole lines) ignoring trailing whitespace, then indentation.
@@ -160,7 +176,7 @@ public struct EditFileTool: Tool {
 
     public func preview(_ args: ToolArguments, context: ToolContext) async throws -> ToolPreview? {
         let p = try plan(args, context: context)
-        return .diff(path: p.relative, unified: LineDiff.unified(old: p.before, new: p.after, path: p.relative), isNewFile: false)
+        return .diff(path: p.relative, unified: LineDiff.unified(old: p.shownBefore, new: p.shownAfter, path: p.relative), isNewFile: false)
     }
 
     public func affectedFiles(_ args: ToolArguments, context: ToolContext) throws -> [URL] {
@@ -171,7 +187,7 @@ public struct EditFileTool: Tool {
         let p = try plan(args, context: context)
         try Data(p.after.utf8).write(to: p.url, options: .atomic)
         context.reads?.record(p.url)
-        let comparison = LineDiff.compare(old: p.before, new: p.after)
+        let comparison = LineDiff.compare(old: p.shownBefore, new: p.shownAfter)
         let diff = LineDiff.unified(comparison, path: p.relative)
         let (added, removed) = LineDiff.stats(comparison)
         // Show the model the edited regions with line numbers, so it can check the result and edit again.

@@ -39,7 +39,7 @@ final class Subprocess: @unchecked Sendable {
         let proc = Subprocess()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
-                DispatchQueue.global(qos: .userInitiated).async {
+                OwnThread.run {
                     do { cont.resume(returning: try proc.execute(argv, cwd: cwd, environment: environment,
                                                                  timeout: timeout, onOutput: onOutput)) }
                     catch { cont.resume(throwing: error) }
@@ -51,7 +51,7 @@ final class Subprocess: @unchecked Sendable {
     }
 
     /// Blocking: spawns, streams output until EOF, waits for exit.
-    private func execute(_ argv: [String], cwd: String, environment: [String: String], timeout: TimeInterval,
+    func execute(_ argv: [String], cwd: String, environment: [String: String], timeout: TimeInterval,
                          onOutput: @escaping @Sendable (Data) -> Void) throws -> Result {
         // Stopped before it started (Stop came while this was on its way to a thread): don't start it.
         if lock.withLock({ cancelled }) {
@@ -72,12 +72,18 @@ final class Subprocess: @unchecked Sendable {
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
-        // New process group (pgid = pid); close every descriptor not set up above.
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF))
+        // New process group (pgid = pid); close every descriptor not set up above. Default handlers and nothing blocked:
+        // the spawning thread's mask is inherited otherwise, and these threads block signals. uv (tokio) then never
+        // saw SIGCHLD and waited for good after its child had exited (U9's spec-kit setup; Background.swift had the same
+        // fix for SIGTERM).
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
         posix_spawnattr_setpgroup(&attr, 0)
         var defaults = sigset_t()
         sigfillset(&defaults)
         posix_spawnattr_setsigdefault(&attr, &defaults)
+        var none = sigset_t()
+        sigemptyset(&none)
+        posix_spawnattr_setsigmask(&attr, &none)
 
         let cArgs = argv.map { strdup($0) } + [nil]
         let cEnv = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]

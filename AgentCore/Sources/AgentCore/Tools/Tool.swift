@@ -36,6 +36,8 @@ public struct ToolContext: Sendable {
     /// A fan-out's warm-up: set when one reply starts several subagents, so siblings of one kind read the first one's
     /// cache instead of each writing it (`CacheWarmup`).
     public var cacheWarmup: CacheWarmup?
+    /// Where a tool that pays for a request outside the model records it (`web_search`); nil: not recorded.
+    public var costs: CostSink?
 
     public init(workspace: Workspace, maxOutputBytes: Int = 16_000, shell: ShellState? = nil,
                 progress: (@Sendable (String) -> Void)? = nil) {
@@ -167,6 +169,8 @@ public struct ToolOutput: Sendable, Hashable {
     public var endsRun = false
     /// Images for the model: they follow the turn's results, in a message of their own.
     public var images: [ImageAttachment] = []
+    /// The checks the loop ran after this edit (`EditChecks`); kept on the result's `ToolResultInfo.checks`.
+    public var editChecks: [EditCheckResult]?
 
     public init(text: String, isError: Bool = false, truncated: Bool = false, display: String? = nil,
                 exitCode: Int32? = nil, fullOutputPath: String? = nil) {
@@ -201,6 +205,11 @@ public struct ToolResultInfo: Codable, Sendable, Hashable {
     public var notes: [String]?
     /// The subagent run a `task` call started: a session in the parent's `.subagents/` folder.
     public var subagentRun: UUID?
+    /// Checks after an edit (`EditChecks`): what ran after this call and how it went. Their failures are in the text too.
+    public var checks: [EditCheckResult]?
+
+    /// Whether a check after this edit failed.
+    public var checkFailed: Bool { checks?.contains(where: \.failed) ?? false }
 
     public init(toolName: String, isError: Bool, truncated: Bool, duration: Double, display: String? = nil,
                 denied: Bool? = nil, exitCode: Int32? = nil, fullOutputPath: String? = nil) {

@@ -73,6 +73,22 @@ struct ApprovalCard: View {
                                                         focus: focus, inCard: feedbackFocused))
                     .help("For the rest of this session (⌥⌘A)")
                 }
+                if let rule = request.suggestedRule, let scope = request.saveScope {
+                    Button("Save for \(scope)") {
+                        if CardKeys.pressCounts(since: appearedAt) { answer(.allowAndSave(rule)) }
+                    }
+                    .keyboardShortcut(CardKeys.shortcut(.confirm, KeyboardShortcut("s", modifiers: [.command, .option]),
+                                                        focus: focus, inCard: feedbackFocused))
+                    .help("Always allow \(rule.displayName), in this session and later ones: saved as a rule in a settings file (⌥⌘S)")
+                }
+                if let rule = request.broaderRule {
+                    Button("Always allow \(rule.displayName)") {
+                        if CardKeys.pressCounts(since: appearedAt) { answer(.allowAlways(rule)) }
+                    }
+                    .keyboardShortcut(CardKeys.shortcut(.confirm, KeyboardShortcut("a", modifiers: [.command, .option, .shift]),
+                                                        focus: focus, inCard: feedbackFocused))
+                    .help("For the rest of this session (⇧⌥⌘A)")
+                }
                 Spacer()
                 Button(feedback.isEmpty ? "Deny" : "Deny with feedback") {
                     answer(.deny(feedback: feedback.isEmpty ? nil : feedback))
@@ -339,6 +355,12 @@ struct PlanCard: View {
     let pending: ChatController.PendingPlan
     let decide: (PlanDecision) -> Void
     @State private var feedback = ""
+    /// U12: the plan as numbered lines to comment on, instead of rendered.
+    @State private var commenting = false
+    @State private var comments: [PlanComment] = []
+    @State private var hovered: Int?
+    @State private var writing: Int?
+    @State private var draft = ""
     @FocusState private var feedbackFocused: Bool
     /// Where the window's typing goes, and when this card appeared: its keys keep out of other fields, and a press
     /// right after it appeared (the end of the last card's answer, in the same spot) doesn't answer it (`CardKeys`).
@@ -354,13 +376,22 @@ struct PlanCard: View {
                 if let file = pending.proposal.file {
                     Text(file.lastPathComponent).font(.caption).foregroundStyle(.secondary).help(file.path)
                 }
+                Toggle("Comment on Lines", isOn: $commenting).toggleStyle(.button).controlSize(.small)
+                    .help("Show the plan's lines to comment on, one at a time; Revise sends every comment")
             }
             ScrollView {
-                MarkdownView(markdown: pending.proposal.plan)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+                if commenting {
+                    lineList
+                } else {
+                    MarkdownView(markdown: pending.proposal.plan)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
             }
             .frame(maxHeight: 360)
+            if !comments.isEmpty {
+                Text("\(comments.count) comment\(comments.count == 1 ? "" : "s") to send with Revise").font(.caption).foregroundStyle(.secondary)
+            }
 
             HStack(spacing: 10) {
                 Button("Approve, Accept Edits") {
@@ -385,7 +416,7 @@ struct PlanCard: View {
                     .focused($feedbackFocused)
                     .onSubmit(revise)
                 Button("Revise", action: revise)
-                    .disabled(feedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(feedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && comments.isEmpty)
                     .help("Send the plan back with your feedback; the agent stays in Plan mode")
             }
         }
@@ -396,7 +427,57 @@ struct PlanCard: View {
 
     private func revise() {
         let t = feedback.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty || !comments.isEmpty else { return }
+        decide(.revise(comments: comments, note: t))
+    }
+
+    /// The plan's lines, numbered; hovering one offers a comment, as the diff view's lines do.
+    private var lineList: some View {
+        let lines = PlanComment.lines(pending.proposal.plan)
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { i, line in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("\(i + 1)").font(.caption.monospacedDigit()).foregroundStyle(.tertiary).frame(width: 26, alignment: .trailing)
+                    Text(line.isEmpty ? " " : line).font(.callout.monospaced()).textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    // Always there (faint until hovered): reachable from the keyboard and VoiceOver too.
+                    if !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                        Button { writing = i; draft = "" } label: { Image(systemName: "plus.bubble") }
+                            .buttonStyle(.borderless).opacity(hovered == i ? 1 : 0.35)
+                            .help("Comment on this line").accessibilityLabel("Comment on line \(i + 1)")
+                    }
+                }
+                .contentShape(Rectangle())
+                .onHover { hovered = $0 ? i : (hovered == i ? nil : hovered) }
+                ForEach(comments.filter { $0.line == i + 1 }) { c in
+                    HStack(spacing: 6) {
+                        Image(systemName: "text.bubble").foregroundStyle(.purple)
+                        Text(c.text).font(.caption)
+                        Button { comments.removeAll { $0.id == c.id } } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                            .buttonStyle(.borderless).help("Remove this comment")
+                    }
+                    .padding(.leading, 32).padding(.vertical, 2)
+                }
+                if writing == i {
+                    HStack {
+                        TextField("Comment on line \(i + 1)", text: $draft).textFieldStyle(.roundedBorder)
+                            .onSubmit { addComment(i, line) }
+                        Button("Add") { addComment(i, line) }.disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
+                        Button("Cancel") { writing = nil }
+                    }
+                    .padding(.leading, 32).padding(.vertical, 3)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 4)
+    }
+
+    private func addComment(_ i: Int, _ line: String) {
+        let t = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
-        decide(.revise(t))
+        comments.append(PlanComment(line: i + 1, quote: line, text: t))
+        writing = nil
+        draft = ""
     }
 }

@@ -76,15 +76,16 @@ private func readme(_ ws: Workspace) -> String {
 
     @Test func alwaysAllowAddsARuleForTheRestOfTheRun() async throws {
         let ws = try makeProject()
-        let turns = [SSE.toolCall("b1", "bash", #"{"command":"echo one"}"#),
-                     SSE.toolCall("b2", "bash", #"{"command":"echo two"}"#),
-                     SSE.toolCall("b3", "bash", #"{"command":"ls"}"#),
+        // Commands that change something: read-only ones run unasked in Ask mode (U0).
+        let turns = [SSE.toolCall("b1", "bash", #"{"command":"touch one"}"#),
+                     SSE.toolCall("b2", "bash", #"{"command":"touch two"}"#),
+                     SSE.toolCall("b3", "bash", #"{"command":"mkdir three"}"#),
                      SSE.content("done")]
         let (log, _) = await run(turns, mode: .ask, ws: ws) { r in
             r.suggestedRule.map { .allowAlways($0) } ?? .allow
         }
-        #expect(log.rules == [.command("echo"), .command("ls")])
-        #expect(log.requests.map(\.call.id) == ["b1", "b3"])        // "echo two" matched the rule
+        #expect(log.rules == [.command("touch"), .command("mkdir")])
+        #expect(log.requests.map(\.call.id) == ["b1", "b3"])        // "touch two" matched the rule
         #expect(log.results.map { $0.content.contains("Exit code 0") } == [true, true, true])
     }
 

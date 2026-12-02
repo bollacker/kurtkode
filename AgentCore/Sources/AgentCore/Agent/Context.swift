@@ -14,18 +14,57 @@ public struct ContextBudget: Sendable, Hashable {
     public var keepFraction: Double
     /// Room held back for the reply.
     public var outputReserve: Int
+    /// Compact by this many prompt tokens even when the window has room: where the cost of re-reading the session each
+    /// step outweighs a compaction's (`costOptimalThreshold`). Nil: the window decides alone.
+    public var costCap: Int?
+    /// What replaces the start of the session at the threshold (U14): a summary with the recent messages kept, or a
+    /// handoff with nothing kept but the files it names.
+    public var style: ContextStyle = .summary
 
-    public init(limit: Int, compactAt: Double = 0.7, keepFraction: Double = 0.2, outputReserve: Int = 4096) {
+    public init(limit: Int, compactAt: Double = 0.7, keepFraction: Double = 0.2, outputReserve: Int = 4096, costCap: Int? = nil,
+                style: ContextStyle = .summary) {
+        self.style = style
         self.limit = limit
         self.compactAt = compactAt
         self.keepFraction = keepFraction
         self.outputReserve = min(outputReserve, limit / 4)
+        self.costCap = costCap
     }
 
-    public var compactThreshold: Int { Int(Double(limit) * compactAt) - outputReserve }
+    public var compactThreshold: Int { min(Int(Double(limit) * compactAt) - outputReserve, costCap ?? .max) }
+
+    /// The prompt size at which compacting costs least per step, for a model priced at `rates` (dollars per million
+    /// tokens). Every step re-reads the prompt at the cache-read price and writes what it added; a compaction reads it
+    /// all once more, writes a summary, and leaves the fixed part (`fixed`: system prompt and tools), the summary and
+    /// up to half of what remains under the threshold (`Compactor.plan` keeps at most half the room, and at most a fifth of the window). Searched over 40k
+    /// tokens up to `limit`: the threshold is in the size left after it, so there's no closed form. Nil when nothing
+    /// below the window's own threshold is cheaper. CACHING_REPORT.md section 5.
+    public static func costOptimalThreshold(rates r: PriceList.Rates, hourCache: Bool, fixed: Int, growth: Int = 5_000,
+                                            summaryTokens: Int = 4_000, limit: Int) -> Int? {
+        let write = hourCache ? r.cacheWrite1h : r.cacheWrite5m
+        guard r.input > 0, r.cacheRead > 0, write > 0, limit > 60_000 else { return nil }
+        func perStep(_ t: Double) -> Double {
+            let s = Double(fixed + summaryTokens) + min(Double(limit) * 0.2, max(0, t - Double(fixed)) / 2)
+            guard t > s + Double(growth) else { return .infinity }
+            let compaction = s * write + t * r.cacheRead + Double(summaryTokens) * r.output
+            return (t + s) / 2 * r.cacheRead + Double(growth) * write + compaction * Double(growth) / (t - s)
+        }
+        let candidates = stride(from: 40_000, through: limit, by: 10_000).map(Double.init)
+        guard let best = candidates.min(by: { perStep($0) < perStep($1) }), best < Double(limit) * 0.7 else { return nil }
+        return Int(best)
+    }
     /// How far below the threshold trimming tool outputs aims, so it doesn't happen again on the next turn.
     var trimHeadroom: Int { limit / 4 }
     var keepBudget: Int { Int(Double(limit) * keepFraction) }
+}
+
+/// How the loop frees context at the threshold (U14, an eval switch until its gate is passed).
+public enum ContextStyle: String, Sendable, Hashable, Codable, CaseIterable {
+    /// A structured summary in the system prompt, the recent messages kept verbatim (B7).
+    case summary
+    /// Amp's handoff, automated: the model writes a goal, facts and the files to carry; nothing of the conversation is
+    /// kept, and the next prompt starts from the handoff and those files, read fresh.
+    case handoff
 }
 
 /// A summary that stands in for the start of a session.
@@ -219,6 +258,69 @@ public enum Compactor {
         """
     }
 
+    /// The handoff request (U14): what a fresh start needs, with the files to reopen named one per line.
+    static func handoffInstruction(words: Int = 400) -> String {
+        """
+        This session is about to be handed off: a fresh session will continue the work with only your handoff note,         plus the files you list, read fresh from disk. Nothing else of this conversation will be there.         Stop working on the task for this one reply: do not call tools and do not continue the work.         Start your reply with the line "## Handoff", then fill in these sections in Markdown, under \(words) words in all         (leave out a section that would be empty):
+
+        ### Goal
+        Every request the user made, quoted word for word where the wording carries instructions or constraints. The         latest one last.
+        ### State
+        What is finished, with the files changed (path and what changed), and the last test or build result.
+        ### Facts
+        What you found out that the next session must not have to find again: locations (file and line), how things         work, decisions and why, errors and their causes.
+        ### Files
+        The files the next session should have open, most important first, one per line as "- path" relative to the         project, at most 8. Only files that exist.
+        ### Next step
+        The very next action, specific enough to start on at once.
+        """
+    }
+
+    static let handoffLead = "Continue the task from the handoff above."
+
+    /// The paths in a handoff's Files section.
+    static func handoffFiles(_ text: String) -> [String] {
+        var inFiles = false
+        var out: [String] = []
+        for raw in text.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#") { inFiles = line.lowercased().hasSuffix("files"); continue }
+            guard inFiles, line.hasPrefix("- ") || line.hasPrefix("* ") else { continue }
+            var path = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            for stop in [" — ", " – ", " - ", ": ", " ("] {
+                if let r = path.range(of: stop) { path = String(path[..<r.lowerBound]) }
+            }
+            path = path.trimmingCharacters(in: CharacterSet(charactersIn: "`*\"' "))
+            if !path.isEmpty, !out.contains(path) { out.append(path) }
+        }
+        return Array(out.prefix(8))
+    }
+
+    /// The handoff's first user message: the lead, then the files it names as they are now, inside the project only,
+    /// in at most `maxBytes` (shared out in order; a file that doesn't fit is cut, with a note).
+    static func handoffContinuation(_ handoff: String, root: URL?, maxBytes: Int) -> String {
+        var out = handoffLead
+        guard let root else { return out }
+        let base = root.standardizedFileURL.resolvingSymlinksInPath().path
+        var left = maxBytes
+        var shown: [String] = []
+        for path in handoffFiles(handoff) {
+            let url = (path.hasPrefix("/") ? URL(fileURLWithPath: path) : root.appending(path: path)).standardizedFileURL.resolvingSymlinksInPath()
+            guard url.path.hasPrefix(base + "/"), let data = FileManager.default.contents(atPath: url.path),
+                  let text = String(data: data, encoding: .utf8), left > 200 else { continue }
+            let rel = String(url.path.dropFirst(base.count + 1))
+            var body = text
+            if body.utf8.count > left {
+                body = String(decoding: Data(body.utf8.prefix(left)), as: UTF8.self)
+                body += "\n[… cut here: read the rest with read_file if you need it]"
+            }
+            left -= body.utf8.count
+            shown.append("--- \(rel) ---\n" + body)
+        }
+        if !shown.isEmpty { out += " The files it names, as they are now:\n\n" + shown.joined(separator: "\n\n") }
+        return out
+    }
+
     /// How long a summary may be: longer as the context allows (a 16k context keeps the old ~400 words).
     static func summaryWords(limit: Int?) -> Int {
         guard let limit else { return 400 }
@@ -387,8 +489,9 @@ public enum Compactor {
     static func summarize(client: ChatClient, model: String, messages: [ChatMessage], tools: [ToolDefinition],
                           limits: TurnLimits, maxTokens: Int = 1500, shape: HistoryShape = HistoryShape(),
                           thinking: Bool = true, cacheForAnHour: Bool = false, cacheKey: String? = nil, meter: CostMeter? = nil,
-                          costs: CostSink? = nil, wire: WireLog? = nil, recorded: RequestIDs? = nil, words: Int = 400) async -> String? {
-        let summaryInstruction = Self.summaryInstruction(words: words)
+                          costs: CostSink? = nil, wire: WireLog? = nil, recorded: RequestIDs? = nil, words: Int = 400,
+                          style: ContextStyle = .summary) async -> String? {
+        let summaryInstruction = style == .handoff ? Self.handoffInstruction(words: words) : Self.summaryInstruction(words: words)
         func send(_ request: ChatRequest, _ limits: TurnLimits, accepted: (ChatMessage) -> Bool) async -> ChatMessage {
             let tap = wire == nil ? nil : WireTap()
             let started = Date()
@@ -417,7 +520,9 @@ public enum Compactor {
         var summaryLimits = limits
         summaryLimits.maxTokens = request.maxTokens
         func usable(_ r: ChatMessage) -> Bool {
-            r.meta?.stopReason == .completed && r.toolCalls.isEmpty && looksLikeSummary(r.content.trimmingCharacters(in: .whitespacesAndNewlines))
+            let t = r.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            return r.meta?.stopReason == .completed && r.toolCalls.isEmpty
+                && (style == .handoff ? t.count > 80 && t.prefix(200).lowercased().contains("handoff") : looksLikeSummary(t))
         }
         let reply = await send(request, summaryLimits, accepted: usable)
         let text = reply.content.trimmingCharacters(in: .whitespacesAndNewlines)

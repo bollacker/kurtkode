@@ -159,6 +159,16 @@ public enum CacheLedger {
         return max(0, Double(tokens) * (paidRate - lp.rates.cacheRead / 1_000_000))
     }
 
+    /// The mean tokens a reply request adds to the prompt, over the session's main replies that grew it (a compaction
+    /// or a new run shrinks it; those steps are left out). Nil with fewer than 3 such steps.
+    public static func meanGrowth(_ entries: [CostEntry]) -> Int? {
+        let prompts = entries.filter { $0.agent == "main" && ($0.purpose == .reply || $0.purpose == .nudgedReply) }
+            .sorted { $0.start < $1.start }.compactMap { $0.tokens?.promptTokens }
+        let steps = zip(prompts, prompts.dropFirst()).map { $1 - $0 }.filter { $0 > 0 }
+        guard steps.count >= 3 else { return nil }
+        return steps.reduce(0, +) / steps.count
+    }
+
     // MARK: - A cold session
 
     /// What the next message to a session whose cache has expired will cost, in words, or nil when its cache should

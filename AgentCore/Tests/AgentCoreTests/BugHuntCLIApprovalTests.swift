@@ -57,6 +57,13 @@ private func decide(_ answers: [String?], rule: AllowRule? = nil, cancelled: Boo
         #expect(await decide(["use the other folder "]).0 == .deny(feedback: "use the other folder"))
     }
 
+    @Test func wTakesTheWiderRule() {
+        #expect(ApprovalPrompt.decision("w", suggestedRule: .domain("example.com"), broaderRule: .anyWebsite) == .allowAlways(.anyWebsite))
+        #expect(ApprovalPrompt.decision("a", suggestedRule: .domain("example.com"), broaderRule: .anyWebsite) == .allowAlways(.domain("example.com")))
+        // With no wider rule, "w" is what to do instead, as any other word is.
+        #expect(ApprovalPrompt.decision("w", suggestedRule: .command("ls")) == .deny(feedback: "w"))
+    }
+
     @Test func flushingIsOnlyForATerminal() throws {
         var fds: [Int32] = [0, 0]
         #expect(pipe(&fds) == 0)

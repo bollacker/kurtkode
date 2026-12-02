@@ -139,6 +139,7 @@ public struct ModelPool: Codable, Sendable, Hashable {
         case "openrouter": return openRouter().map { ResolvedPoolEntry(entry: e, endpoint: $0, model: e.model) }
         case "anthropic": return endpoints.first { $0.kind == .anthropic }.map { ResolvedPoolEntry(entry: e, endpoint: $0, model: e.model) }
         case "gemini": return endpoints.first { $0.kind == .gemini }.map { ResolvedPoolEntry(entry: e, endpoint: $0, model: e.model) }
+        case "chatgpt": return endpoints.first { $0.kind == .chatgpt }.map { ResolvedPoolEntry(entry: e, endpoint: $0, model: e.model) }
         case "claude":
             guard let (endpoint, model) = ModelAlias.resolve(e.model, endpoints: endpoints) else { return nil }
             return ResolvedPoolEntry(entry: e, endpoint: endpoint, model: model)
@@ -146,6 +147,12 @@ public struct ModelPool: Codable, Sendable, Hashable {
             guard let id = UUID(uuidString: e.endpoint), let endpoint = endpoints.first(where: { $0.id == id }) else { return nil }
             return ResolvedPoolEntry(entry: e, endpoint: endpoint, model: e.model)
         }
+    }
+
+    /// Where a run on the ChatGPT plan goes on when the plan's limit is reached: the first main model that isn't on
+    /// the plan.
+    public func planLimitFallback(endpoints: [Endpoint]) -> ResolvedPoolEntry? {
+        available(.main, endpoints: endpoints).first { $0.endpoint.kind != .chatgpt }
     }
 
     /// Enabled entries with `role` that run here, in pool order.
@@ -258,7 +265,7 @@ public enum SubagentRouting {
 
     /// Whether a subagent's model is the pool's to choose: its definition names none and Settings leave it automatic.
     public static func routed(_ agent: AgentDefinition, settings: RunSettings) -> Bool {
-        agent.model == nil && settings.subagentModel == nil && settings.subagentAutomatic
+        agent.model == nil && agent.poolRouted && settings.subagentModel == nil && settings.subagentAutomatic
     }
 
     /// The judge for an important task's run when none is chosen, for a hosted main model: the pool's first judge that

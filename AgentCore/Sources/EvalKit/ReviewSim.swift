@@ -132,7 +132,7 @@ public enum ReviewSim {
                                   reasoning: reviewer.reasoning != nil ? "none" : reviewer.profile.reasoning,
                                   providers: reviewer.profile.providers)
         var limits = TurnLimits(maxTokens: 8192, wallClock: 600)
-        if reviewer.endpoint.kind.api != .openai { limits.maxTokens = 16_384; limits.wallClock = 900 }
+        if reviewer.endpoint.api != .openai { limits.maxTokens = 16_384; limits.wallClock = 900 }
         let began = Date()
         let r = await CodeReview.run(model, prompt: prompt, costs: sink, meter: nil, limits: limits)
         let entries = costs.lock.withLock { costs.entries }

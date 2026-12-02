@@ -24,8 +24,13 @@ enum Pref {
     static let withheldFromRemote = RunSettings.Key.withheldFromRemote
     /// Let Claude and Gemini search the web (off by default; billed per search).
     static let webSearch = RunSettings.Key.webSearch
+    /// The search service behind web_search for the other models: "brave", or empty for none (U1).
+    static let searchBackend = RunSettings.Key.searchBackend
     /// Ask before destructive commands in every mode (default on).
     static let guardDangerous = RunSettings.Key.guardDangerous
+    static let readOnlyWithoutAsking = RunSettings.Key.readOnlyWithoutAsking
+    static let testsWithoutAsking = RunSettings.Key.testsWithoutAsking
+    static let sandboxedWithoutAsking = RunSettings.Key.sandboxedWithoutAsking
     /// Notify when a run finishes or needs approval while kurtkode is in the background (default on; the CLI rings the bell).
     static let notify = RunSettings.Key.notify
     /// System prompt style: "" automatic, "detailed", or "lean".
@@ -51,6 +56,9 @@ enum Pref {
     /// SandboxUse raw value: when commands run in the sandbox.
     static let sandboxUse = RunSettings.Key.sandboxUse
     static let sandboxNetwork = RunSettings.Key.sandboxNetwork
+    static let sandboxLocalhost = RunSettings.Key.sandboxLocalhost
+    static let autoCommit = RunSettings.Key.autoCommit
+    static let autoCommitTrailer = RunSettings.Key.autoCommitTrailer
     /// More writable directories for sandboxed commands, one per line.
     static let sandboxWritable = RunSettings.Key.sandboxWritable
 
@@ -102,6 +110,7 @@ enum Pref {
             maxSteps: 100,
             sandboxUse: SandboxUse.fullAuto.rawValue,
             sandboxNetwork: false,
+            sandboxLocalhost: false,
             sandboxWritable: "",
             chatTools: true,
             recordWire: true,

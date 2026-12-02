@@ -15,6 +15,12 @@ public struct CLIOptions: Sendable, Equatable {
     public var resume: String?
     public var output = Output.text
     public var maxSteps: Int?
+    /// `--limit`: dollars a run may spend, over Settings' run limit (U16: a scheduled run always has one).
+    public var costLimit: Double?
+    /// `--time`: stop the run after this many seconds (-p).
+    public var timeLimit: TimeInterval?
+    /// `--notify`: a desktop notification when a -p run ends (scheduled runs).
+    public var notify = false
     public var mcp = true
     public var subagents = true
     /// Offer kurtkode's built-in skills (the app's setting can turn them off too).
@@ -22,6 +28,16 @@ public struct CLIOptions: Sendable, Equatable {
     /// --skill-router: overrides Settings for this process.
     public var skillRouting: SkillRouting?
     public var sandbox: SandboxUse?
+    /// --auto-commit: commit what each finished run's edits changed (U18), over Settings.
+    public var autoCommit = false
+    /// --sandbox-localhost: sandboxed commands may use TCP on this Mac (U13), over Settings.
+    public var sandboxLocalhost = false
+    /// --no-readonly-auto: ask before read-only commands too in Ask and Accept Edits (U0), over Settings.
+    public var readOnlyWithoutAsking = true
+    /// --no-tests-auto: ask before test runs too in Ask and Accept Edits, over Settings.
+    public var testsWithoutAsking = true
+    /// --sandboxed-auto: run every command in the sandbox without asking in Ask and Accept Edits, over Settings.
+    public var sandboxedWithoutAsking = false
     public var showThinking = false
     /// --plain: line-at-a-time prompts instead of the live screen.
     public var plain = false
@@ -29,6 +45,11 @@ public struct CLIOptions: Sendable, Equatable {
     public var worktree: String?
     /// --reasoning: this process's reasoning setting, over the model profile's ("default" clears it).
     public var reasoning: String?
+    /// `--compact-at`: off, auto, or a size in tokens (`RunSettings.compactForCost`) for this run.
+    public var compactAt: String?
+    /// `--worker`, `--routing`: a cheaper model that takes some of the run's steps, and which (I8_ROUTING_PLAN.md).
+    public var worker: String?
+    public var routing: StepRouting?
     public var listSessions = false
     /// Folders outside the project the agent may use (--add-dir: read and write, --read-dir: read-only).
     public var folders: [ExtraFolder] = []
@@ -54,7 +75,25 @@ public struct CLIOptions: Sendable, Equatable {
           kurtkode runs                   every recorded agent run with its cost, for analysis (--csv, --json)
           kurtkode endpoint list|add|remove  the model servers (kurtkode endpoint --help)
           kurtkode worktree list|remove   this project's worktrees (kurtkode worktree --help)
+          kurtkode search [brave|off]     the search service behind web_search (kurtkode search --help)
+          kurtkode mcp tools [MODE]       how MCP tools are offered: automatic, native or deferred (kurtkode mcp --help)
+          kurtkode plugin add|list|info|update|remove|enable|disable|approve
+                                          Claude Code plugins (kurtkode plugin help)
+          kurtkode recommended [add NAME]  a short list of add-ons: Context7, GitHub, superpowers, spec-kit
+                                          (kurtkode recommended help)
+          kurtkode acp [options]          the agent for an editor (Zed and others) over the Agent Client Protocol
+                                          on stdin and stdout (kurtkode acp --help)
           kurtkode doctor                 check this setup: servers, tools, sandbox, settings
+          kurtkode check-citations FILE   check a Markdown report's citations and write the results into it
+                                          (-m sets the model that judges claims; exit 1 if any isn't verified or
+                                          supported)
+          kurtkode research "QUESTION" [--limit DOLLARS]
+                                          research a question on the web; the report, its citations checked, goes
+                                          in research/ (exit 0: all verified or supported; 1: some aren't, or cut
+                                          short at the limit; 2: no report)
+          kurtkode schedule add|list|remove|run|log
+                                          prompts run on a schedule by launchd, each with a dollar limit
+                                          (kurtkode schedule --help)
           kurtkode "prompt"               interactive, starting with this prompt
           kurtkode -p "prompt"            run once, print the answer, exit (stdin is added to the prompt)
 
@@ -73,7 +112,23 @@ public struct CLIOptions: Sendable, Equatable {
               --list-sessions             list this project's sessions
               --output FORMAT             text | json | stream-json   (with -p)
               --max-steps N               model turns before pausing (default: the app's setting)
+              --limit DOLLARS             what a run may spend, over the app's run limit (a -p prompt of /goal or /loop
+                                          sets its own with its --limit)
+              --time DURATION             stop a -p run after this long (30m, 2h)
+              --notify                    a desktop notification when a -p run ends (scheduled runs use it)
               --sandbox WHEN              fullAuto | always | never   (default: the app's setting)
+              --auto-commit               commit the files each finished run's edits changed, with the request as the
+                                          message and the app's trailer (default "Generated-by: kurtkode (MODEL)"); not
+                                          files that already had changes of yours (the app's setting can turn it on too)
+              --sandbox-localhost         sandboxed commands may use this Mac's network (dev servers, browser checks),
+                                          and so reach every local service (the app's setting can turn it on too)
+              --no-readonly-auto          ask before commands that only read (ls, git status, grep…) in the ask and
+                                          acceptEdits modes too; by default they run unasked, in a sandbox that blocks
+                                          writes (the app's setting can turn this off too)
+              --no-tests-auto             ask before test runs (pytest, swift test, npm test…) in the ask and
+                                          acceptEdits modes too; by default they run unasked, in Full Auto's sandbox
+              --sandboxed-auto            in the ask and acceptEdits modes, run every command unasked in Full Auto's
+                                          sandbox, as Full Auto does (commands like open, kill and sudo still ask)
               --no-mcp                    don't start MCP servers
               --no-subagents              don't offer the task tool
               --no-builtin-skills         offer only the project's and your own skills, not kurtkode's
@@ -84,6 +139,11 @@ public struct CLIOptions: Sendable, Equatable {
               --plain                     line-at-a-time prompts instead of the live screen (always so without a terminal)
               --reasoning LEVEL           none (off) | low | medium | high | … | default: how much the model reasons,
                                           over its profile's setting (the app's model settings)
+              --compact-at SIZE           off | auto | a size such as 150k: compact the conversation at a size chosen for
+                                          cost (auto: from the model's prices), not only at 70% of its context
+              --worker SPEC               a cheaper model, or endpoint:model, that takes some of the run's steps on the same
+                                          conversation (with --routing; follow-through when --routing is left out)
+              --routing POLICY            off | alternate | follow-through | checked | hand-off: which steps go to the worker
               --endpoint NAME=URL         an OpenAI-compatible server for this run only (no key, not saved);
                                           use it with -m NAME:model
           -h, --help, --version
@@ -138,9 +198,24 @@ public struct CLIOptions: Sendable, Equatable {
             case "--max-steps":
                 guard let n = Int(try value(a)), n > 0 else { throw ParseError(message: "--max-steps wants a positive number") }
                 o.maxSteps = n
+            case "--limit":
+                let v = try value(a)
+                guard let n = Double(v.hasPrefix("$") ? String(v.dropFirst()) : v), n > 0, n.isFinite else {
+                    throw ParseError(message: "--limit takes an amount in dollars above 0")
+                }
+                o.costLimit = n
+            case "--time":
+                guard let s = RepeatRun.duration(try value(a)) else { throw ParseError(message: "--time takes a duration such as 30m or 2h") }
+                o.timeLimit = s
+            case "--notify": o.notify = true
             case "--sandbox":
                 guard let s = SandboxUse(rawValue: try value(a)) else { throw ParseError(message: "--sandbox wants fullAuto, always, or never") }
                 o.sandbox = s
+            case "--sandbox-localhost": o.sandboxLocalhost = true
+            case "--auto-commit": o.autoCommit = true
+            case "--no-readonly-auto": o.readOnlyWithoutAsking = false
+            case "--no-tests-auto": o.testsWithoutAsking = false
+            case "--sandboxed-auto": o.sandboxedWithoutAsking = true
             case "--no-mcp": o.mcp = false
             case "--no-subagents": o.subagents = false
             case "--no-builtin-skills": o.builtinSkills = false
@@ -150,6 +225,18 @@ public struct CLIOptions: Sendable, Equatable {
             case "--show-thinking": o.showThinking = true
             case "--plain": o.plain = true
             case "-w", "--worktree": o.worktree = try value(a)
+            case "--compact-at":
+                let v = try value(a).lowercased()
+                guard v == "off" || v == "auto" || Double(v.hasSuffix("k") ? String(v.dropLast()) : v) != nil else {
+                    throw ParseError(message: "--compact-at takes off, auto, or a size in tokens such as 150k")
+                }
+                o.compactAt = v
+            case "--worker": o.worker = try value(a)
+            case "--routing":
+                guard let r = StepRouting(rawValue: try value(a)) else {
+                    throw ParseError(message: "--routing takes " + StepRouting.allCases.map(\.rawValue).joined(separator: ", "))
+                }
+                o.routing = r
             case "--reasoning":
                 let level = try value(a).lowercased()
                 let known = ["default", "none", "off", "minimal", "low", "medium", "high", "xhigh", "max"]
@@ -225,7 +312,7 @@ public struct CLIOptions: Sendable, Equatable {
     }
 
     /// The flags of the agent's command line that take a value (for finding a subcommand after them).
-    static let valueFlags: Set<String> = ["-m", "--model", "--mode", "-C", "--cwd", "--add-dir", "--read-dir", "-r", "--resume",
+    static let valueFlags: Set<String> = ["-m", "--model", "--compact-at", "--mode", "-C", "--cwd", "--add-dir", "--read-dir", "-r", "--resume",
                                           "--output", "--max-steps", "--sandbox", "--skill-router", "-w", "--worktree",
                                           "--reasoning", "--endpoint"]
 

@@ -224,7 +224,7 @@ public struct GitRepo: Sendable {
         }
         let env = Self.environment(keeping: Self.keptVariables, overrides)
         return try await withCheckedThrowingContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
+            OwnThread.run {
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
                 p.arguments = ["-C", root.path] + Self.safeConfig + ["-c", "color.ui=never", "-c", "core.quotePath=false"] + arguments
@@ -237,7 +237,7 @@ public struct GitRepo: Sendable {
                 do { exited = try p.startWithExitSignal() } catch { cont.resume(throwing: error); return }
                 if let input {
                     let w = inp.inputForChild
-                    DispatchQueue.global().async { try? w.write(contentsOf: Data(input.utf8)); try? w.close() }
+                    OwnThread.run { try? w.write(contentsOf: Data(input.utf8)); try? w.close() }
                 }
                 // Both pipes are drained while git runs, so neither can fill up and stall it, and the wait for its exit
                 // has a limit. A child git started (ssh) can keep the pipes open after git is stopped, so their reads get

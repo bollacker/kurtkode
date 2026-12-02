@@ -15,6 +15,8 @@ public struct StatusInfo: Sendable, Equatable {
     /// What the agent is doing, with when it started.
     public var activity: String?
     public var activitySince: Date?
+    /// A goal or loop under way (U16): its run and what it has used of its limits.
+    public var repeating: String?
 
     public init() {}
 
@@ -50,6 +52,7 @@ public struct StatusInfo: Sendable, Equatable {
         var parts = [model.split(separator: "/").last.map(String.init) ?? model, mode + (nextMode.map { " → \($0) next" } ?? "")]
         if let used = contextUsed, let limit = contextLimit, limit > 0 { parts.append("ctx \(used * 100 / limit)%") }
         if let spent { parts.append((spentIsEstimate ? "≈" : "") + String(format: spent < 1 ? "$%.3f" : "$%.2f", spent)) }
+        if let repeating { parts.append(TerminalText.oneLine(repeating)) }
         return style.dim(parts.joined(separator: " · ") + " · shift+tab mode · ctrl+o output · /help")
     }
 }

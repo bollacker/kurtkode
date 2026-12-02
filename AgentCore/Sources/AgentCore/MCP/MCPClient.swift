@@ -147,6 +147,8 @@ public actor MCPClient {
         public var instructions: String?
         /// It says it serves resources.
         public var hasResources = false
+        /// It says it serves prompts (offered as `/mcp__server__prompt`).
+        public var hasPrompts = false
     }
 
     public struct ToolInfo: Sendable, Hashable {
@@ -168,6 +170,30 @@ public actor MCPClient {
     public struct CallResult: Sendable, Hashable {
         public var text: String
         public var isError: Bool
+        /// Images the result carries, decoded (U7); the text doesn't mention them.
+        public var images: [Image] = []
+    }
+
+    public struct Image: Sendable, Hashable {
+        public var data: Data
+        public var mimeType: String
+    }
+
+    public struct PromptInfo: Sendable, Hashable {
+        public struct Argument: Sendable, Hashable {
+            public var name: String
+            public var description: String
+            public var required: Bool
+        }
+        public var name: String
+        public var description: String
+        public var arguments: [Argument]
+    }
+
+    /// A prompt filled in by the server: its messages' text, and their images.
+    public struct Prompt: Sendable, Hashable {
+        public var text: String
+        public var images: [Image]
     }
 
     public static let protocolVersion = "2025-06-18"
@@ -177,6 +203,7 @@ public actor MCPClient {
     private var pending: [Int: CheckedContinuation<JSONValue, Error>] = [:]
     private var closedReason: String?
     private var toolsChanged: (@Sendable () -> Void)?
+    private var promptsChanged: (@Sendable () -> Void)?
     private var onClose: (@Sendable (String) -> Void)?
     public private(set) var server: ServerInfo?
 
@@ -200,7 +227,10 @@ public actor MCPClient {
             info.name = s["name"]?.stringValue ?? "?"
             info.version = s["version"]?.stringValue ?? "?"
         }
-        if case .object(let c)? = o["capabilities"] { info.hasResources = c["resources"] != nil }
+        if case .object(let c)? = o["capabilities"] {
+            info.hasResources = c["resources"] != nil
+            info.hasPrompts = c["prompts"] != nil
+        }
         server = info
         await transport.setProtocolVersion(info.protocolVersion)
         try await notify("notifications/initialized")
@@ -209,6 +239,7 @@ public actor MCPClient {
     }
 
     public func onToolsChanged(_ handler: @escaping @Sendable () -> Void) { toolsChanged = handler }
+    public func onPromptsChanged(_ handler: @escaping @Sendable () -> Void) { promptsChanged = handler }
     /// Called once when the connection ends by itself (the server exited or dropped it), not on `close()`.
     public func onClosed(_ handler: @escaping @Sendable (String) -> Void) { onClose = handler }
 
@@ -263,28 +294,91 @@ public actor MCPClient {
         }.joined(separator: "\n")
     }
 
-    /// Calls a tool. Text parts are joined; other content is described, since tool results are text here.
+    /// Calls a tool. Text parts are joined, images decoded (an embedded resource that's an image counts), and other
+    /// content described, since tool results are text here.
     public func callTool(_ name: String, arguments: JSONValue, timeout: TimeInterval = 300) async throws -> CallResult {
         let result = try await request("tools/call", ["name": .string(name), "arguments": arguments], timeout: timeout)
         guard case .object(let o) = result else { return CallResult(text: "", isError: false) }
-        var parts: [String] = []
+        var parts: [String] = [], images: [Image] = []
         if case .array(let content)? = o["content"] {
-            for case .object(let c) in content {
-                switch c["type"]?.stringValue {
-                case "text": parts.append(c["text"]?.stringValue ?? "")
-                case "image": parts.append("[image (\(c["mimeType"]?.stringValue ?? "unknown type")) returned; not shown to the model]")
-                case "audio": parts.append("[audio returned; not shown to the model]")
-                case "resource":
-                    if case .object(let r)? = c["resource"] {
-                        parts.append(r["text"]?.stringValue ?? "[resource \(r["uri"]?.stringValue ?? "")]")
-                    }
-                case "resource_link": parts.append("[resource link: \(c["uri"]?.stringValue ?? "")]")
-                default: break
-                }
-            }
+            for case .object(let c) in content { Self.read(c, into: &parts, images: &images) }
         }
-        if parts.isEmpty, let structured = o["structuredContent"] { parts.append(TextToolCalls.encode(structured)) }
-        return CallResult(text: parts.joined(separator: "\n"), isError: o["isError"] == .bool(true))
+        if parts.isEmpty, images.isEmpty, let structured = o["structuredContent"] { parts.append(TextToolCalls.encode(structured)) }
+        return CallResult(text: parts.joined(separator: "\n"), isError: o["isError"] == .bool(true), images: images)
+    }
+
+    /// One content block of a tool result or a prompt message.
+    static func read(_ c: [String: JSONValue], into parts: inout [String], images: inout [Image]) {
+        switch c["type"]?.stringValue {
+        case "text": parts.append(c["text"]?.stringValue ?? "")
+        case "image":
+            let type = c["mimeType"]?.stringValue ?? "image/png"
+            if let b64 = c["data"]?.stringValue, let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) {
+                images.append(Image(data: data, mimeType: type))
+            } else {
+                parts.append("[an image (\(type)) that couldn't be read]")
+            }
+        case "audio": parts.append("[audio returned; not shown to the model]")
+        case "resource":
+            guard case .object(let r)? = c["resource"] else { return }
+            if let text = r["text"]?.stringValue { parts.append(text); return }
+            let type = r["mimeType"]?.stringValue ?? ""
+            if type.hasPrefix("image/"), let b64 = r["blob"]?.stringValue, let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) {
+                images.append(Image(data: data, mimeType: type))
+            } else {
+                parts.append("[resource \(r["uri"]?.stringValue ?? "")" + (type.isEmpty ? "" : " (\(type))") + "]")
+            }
+        case "resource_link": parts.append("[resource link: \(c["uri"]?.stringValue ?? "")]")
+        default: break
+        }
+    }
+
+    /// All prompts, following pagination.
+    public func listPrompts() async throws -> [PromptInfo] {
+        var out: [PromptInfo] = []
+        var cursor: String?
+        var pages = 0
+        repeat {
+            pages += 1
+            let result = try await request("prompts/list", cursor.map { ["cursor": .string($0)] } ?? [:])
+            guard case .object(let o) = result, case .array(let items)? = o["prompts"] else { break }
+            for case .object(let p) in items {
+                guard let name = p["name"]?.stringValue else { continue }
+                var arguments: [PromptInfo.Argument] = []
+                if case .array(let args)? = p["arguments"] {
+                    for case .object(let a) in args {
+                        guard let n = a["name"]?.stringValue else { continue }
+                        arguments.append(.init(name: n, description: a["description"]?.stringValue ?? "", required: a["required"] == .bool(true)))
+                    }
+                }
+                out.append(PromptInfo(name: name, description: p["description"]?.stringValue ?? p["title"]?.stringValue ?? "",
+                                      arguments: arguments))
+            }
+            cursor = o["nextCursor"]?.stringValue
+        } while cursor != nil && out.count < 1000 && pages < 100
+        return out
+    }
+
+    /// A prompt filled in with `arguments`. Its messages become one text: as they are when all are the user's, with
+    /// who says what when the prompt also has replies of the assistant's.
+    public func getPrompt(_ name: String, arguments: [String: String]) async throws -> Prompt {
+        let result = try await request("prompts/get", ["name": .string(name), "arguments": .object(arguments.mapValues { .string($0) })])
+        guard case .object(let o) = result, case .array(let messages)? = o["messages"] else { return Prompt(text: "", images: []) }
+        var turns: [(role: String, text: String)] = [], images: [Image] = []
+        for case .object(let m) in messages {
+            var parts: [String] = []
+            // A message's content is one block (the spec), or a list of them (some servers).
+            switch m["content"] {
+            case .object(let c)?: Self.read(c, into: &parts, images: &images)
+            case .array(let list)?: for case .object(let c) in list { Self.read(c, into: &parts, images: &images) }
+            default: break
+            }
+            turns.append((m["role"]?.stringValue ?? "user", parts.joined(separator: "\n")))
+        }
+        let labelled = turns.contains { $0.role != "user" }
+        let text = turns.filter { !$0.text.isEmpty }.map { labelled ? ($0.role == "user" ? "User: " : "Assistant: ") + $0.text : $0.text }
+            .joined(separator: "\n\n")
+        return Prompt(text: text, images: images)
     }
 
     public func close() async {
@@ -363,6 +457,8 @@ public actor MCPClient {
                 try? await transport.send(Self.encode(reply))
             } else if method == "notifications/tools/list_changed" {
                 toolsChanged?()
+            } else if method == "notifications/prompts/list_changed" {
+                promptsChanged?()
             }
             return
         }

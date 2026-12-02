@@ -181,7 +181,7 @@ extension Runner {
         let tools = agent.tools.map { names in AllTools.all.filter { names.contains($0.name) } } ?? AllTools.all
         let policy = PermissionPolicy(mode: .fullAuto)
         var limits = limits
-        if target.endpoint.kind.api != .openai {
+        if target.endpoint.api != .openai {
             limits.maxTokens = max(limits.maxTokens, 16_384)
             limits.wallClock = max(limits.wallClock, 900)
         }
@@ -189,7 +189,7 @@ extension Runner {
         let contextLimit = target.profile.contextLength ?? target.contextLength ?? 32_768
         var config = AgentConfig(tools: tools, maxSteps: task.maxSteps, limits: limits, policy: policy,
                                  approve: { _ in .allow }, shell: ShellState(cwd: dir),
-                                 context: ContextBudget(limit: contextLimit, outputReserve: limits.maxTokens))
+                                 context: ContextBudget(limit: contextLimit, outputReserve: limits.maxTokens, style: target.contextStyle))
         config.maxToolOutputBytes = AgentConfig.toolOutputBytes(contextLimit: contextLimit)
         config.historyShape = target.profile.history
         config.temperature = target.profile.temperature
@@ -198,6 +198,7 @@ extension Runner {
         config.reasoning = target.reasoning
         config.sandbox = sandbox.policy(for: .fullAuto, SandboxPolicy())
         config.costScope = CostScope(run: UUID(), agent: agent.name, card: task.card)
+        config.applyWorker(target, makeClient: makeClient)
         // A fixture that isn't there isn't the model's failure: it isn't called (BUG_HUNT_2026-11-02.md item 46).
         if let setupError {
             return SubagentTaskRun(prompt: prompt, record: RunRecord(), report: "", config: config, workspace: workspace, limits: limits,
@@ -264,7 +265,7 @@ extension Runner {
             costs.lock.withLock { costs.entries.append(e) }
         }
         var limits = limits
-        if judge.endpoint.kind.api != .openai {
+        if judge.endpoint.api != .openai {
             limits.maxTokens = max(limits.maxTokens, 16_384)
             limits.wallClock = max(limits.wallClock, 900)
         }
@@ -279,7 +280,7 @@ extension Runner {
             var builder = SystemPromptBuilder(workspace: workspace, tools: AllTools.all, mode: .fullAuto,
                                               globalInstructions: dir.appending(path: ".none"))
             builder.userFiles = false
-            builder.style = judge.promptStyle ?? .automatic(for: judge.endpoint.kind.api)
+            builder.style = judge.promptStyle ?? .automatic(for: judge.endpoint.api)
             builder.templates = PromptTemplates(overrides: judge.promptDir.map { [$0] } ?? [])
             builder.subagents = true
             j = await JudgeCalibration.parentRating(

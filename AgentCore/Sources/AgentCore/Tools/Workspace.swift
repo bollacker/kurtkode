@@ -236,7 +236,7 @@ func looksBinary(_ data: Data) -> Bool {
 /// Runs a process to completion and returns stdout. Reads while running so a full pipe can't stall it.
 func runProcess(_ executable: String, _ arguments: [String]) async throws -> String {
     try await withCheckedThrowingContinuation { cont in
-        DispatchQueue.global(qos: .userInitiated).async {
+        OwnThread.run {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: executable)
             p.arguments = arguments

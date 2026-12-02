@@ -398,7 +398,7 @@ public enum DebugCommands {
                 if r.endpoint.kind == .openai {
                     price = await RemotePrices.shared.price(client: ChatClient(endpoint: r.endpoint), model: r.model)?.0
                 } else {
-                    price = PriceList.price(api: r.endpoint.kind.api, model: r.model)
+                    price = PriceList.price(api: r.endpoint.api, model: r.model)
                 }
             }
             let rung = e.ladder.map { "rung \($0 + 1)" } ?? ""
@@ -595,7 +595,7 @@ public enum DebugCommands {
             var line = "Cost: " + cost.spentText() + " over \(cost.requests) requests"
             let purposes: [(CostEntry.Purpose, String)] = [(.summary, "summaries"), (.summaryAttempt, "summary attempts"),
                                                            (.retryAttempt, "retried attempts"), (.nudgedReply, "empty replies"),
-                                                           (.fallbackReply, "fallback model"), (.review, "reviews")]
+                                                           (.fallbackReply, "fallback model"), (.workerReply, "worker model"), (.review, "reviews")]
             let extra = purposes.compactMap { p, name in cost.byPurpose[p].map { String(format: "%@ $%.4f", name, $0) } }
             if !extra.isEmpty { line += " (" + extra.joined(separator: ", ") + ")" }
             line += String(format: " · list price $%.4f", cost.listPrice.total)
@@ -749,7 +749,7 @@ public enum DebugCommands {
         if let f = o.systemFile { system = try String(contentsOfFile: (f as NSString).expandingTildeInPath, encoding: .utf8) }
         // Several levels: replay once per level and compare them (--reasoning low,medium,high; "all" for the model's).
         if let r = o.reasoning, r.contains(",") || r == "all" {
-            let levels = r == "all" ? Replay.effortLevels(api: endpoint.kind.api, model: model)
+            let levels = r == "all" ? Replay.effortLevels(api: endpoint.api, model: model)
                 : r.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             if !o.json { out("Replaying turn \(t.number) on \(model) (\(endpoint.name)) at \(levels.joined(separator: ", "))…\n") }
             let client = ChatClient(endpoint: endpoint, apiKey: settings.apiKey(for: endpoint))
@@ -1076,7 +1076,7 @@ public enum DebugCommands {
         let longTokens = TokenEstimator().tokens(long)
         var estimate = "no list price known for \(model)"
         if case .known(let p, _, _) = price {
-            let write = endpoint.kind.api == .anthropic ? longTokens : 0
+            let write = endpoint.api == .anthropic ? longTokens : 0
             func cost(_ out: Int) -> Double {
                 let a = Usage(promptTokens: 30, completionTokens: out)
                 let b = Usage(promptTokens: longTokens, completionTokens: out, cacheWriteTokens: write)

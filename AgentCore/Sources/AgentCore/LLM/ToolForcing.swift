@@ -8,6 +8,8 @@ public enum ToolForcing {
         switch client.api {
         case .gemini: return true
         case .anthropic: return AnthropicWire.canForceTool(model: model, effort: effort)
+        // Not sent yet: a forced call inside the plan's tool namespace is unproven (CACHING_PLAN.md 3.5).
+        case .responses: return false
         case .openai:
             let host = client.baseURL.host()?.lowercased() ?? ""
             return (host.hasSuffix("openrouter.ai") || host == "api.openai.com") && !claudeThinking(model: model, effort: effort)
@@ -19,7 +21,7 @@ public enum ToolForcing {
     public static func canWrite(client: ChatClient, model: String, effort: String?) -> Bool {
         switch client.api {
         case .anthropic: return AnthropicWire.canForceTool(model: model, effort: effort)
-        case .gemini: return true
+        case .gemini, .responses: return true
         case .openai: return !claudeThinking(model: model, effort: effort)
         }
     }

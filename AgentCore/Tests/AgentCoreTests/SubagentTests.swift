@@ -213,12 +213,12 @@ private let taskCall = #"{"description":"Find greet","prompt":"Where is greet() 
         try write(home.appending(path: ".kurtkode/agents/explore.md"), "Can't replace the built-in.\n")
         try write(home.appending(path: ".kurtkode/agents/tester.md"), "---\nmodel: inherit\n---\nRun the tests.\n")
         let agents = AgentDefinitions.load(workspace: project, home: home)
-        #expect(agents.map(\.name) == ["explore", "general", "reviewer", "tester"])
-        let reviewer = agents[2]
+        #expect(agents.map(\.name) == ["explore", "general", "searcher", "reviewer", "tester"])
+        let reviewer = agents[3]
         #expect(reviewer.tools == ["read_file", "grep", "mcp"])
         #expect(reviewer.model == "Openrouter|qwen/qwen3-coder")
         #expect(reviewer.instructions == "Review carefully.")
-        #expect(agents[3].model == nil)
+        #expect(agents[4].model == nil)
         #expect(agents[0].instructions == AgentDefinition.explore.instructions)
     }
 }

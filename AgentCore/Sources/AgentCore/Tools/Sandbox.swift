@@ -18,8 +18,15 @@ import Foundation
 /// preferences still works, and the toolchains (swift, xcodebuild, git, python, npm, brew) ran unchanged under the
 /// denial. LaunchServices and launchd (`open`, `launchctl`) stay reachable: closing them needs a deny-default
 /// `mach-lookup` with an allow list, which is design work (BUG_HUNT_2026-11-02.md Part 2, item 1).
+///
+/// Without network a command may still create (bind) Unix sockets in its temp folder, never connect to one there:
+/// a headless browser binds its singleton socket there (U13), while that folder also holds other apps' sockets (the
+/// user's own Chrome's, which would open pages in their signed-in browser). `allowLocalhost` lets commands reach and
+/// serve TCP on this Mac only (dev servers, browser checks), which also reaches every local service.
 public struct SandboxPolicy: Codable, Sendable, Hashable {
     public var allowNetwork: Bool
+    /// TCP to and from this Mac (localhost) while `allowNetwork` is off (U13).
+    public var allowLocalhost = false
     /// More directories commands may write to (for example a toolchain's cache).
     public var extraWritable: [String]
     /// Directories commands may not write to even where they otherwise could (a read-only extra folder in /tmp).
@@ -28,9 +35,15 @@ public struct SandboxPolicy: Codable, Sendable, Hashable {
     /// model (B1). Templates (`.example`, `.sample`, `.template`, `.dist`) stay readable, as for the file tools.
     public var unreadable: [String] = []
 
-    public init(allowNetwork: Bool = false, extraWritable: [String] = []) {
+    public init(allowNetwork: Bool = false, extraWritable: [String] = [], allowLocalhost: Bool = false) {
         self.allowNetwork = allowNetwork
         self.extraWritable = extraWritable
+        self.allowLocalhost = allowLocalhost
+    }
+
+    /// What it allows of the network, for notes to the model: "." or ", and has no network." and the like.
+    public func networkClause(_ verb: String = "has") -> String {
+        allowNetwork ? "." : allowLocalhost ? ", and \(verb) no network except to this Mac (localhost)." : ", and \(verb) no network."
     }
 
     static let executable = "/usr/bin/sandbox-exec"
@@ -72,7 +85,7 @@ public struct SandboxPolicy: Codable, Sendable, Hashable {
     /// sandbox sees real paths, so /var/folders must be given as /private/var/folders. Unreadable patterns are spliced
     /// in as regexes, only from plain names (`readDenyRegex`).
     static func profile(extraCount: Int, readOnlyCount: Int = 0, pinnedCount: Int = 0, allowNetwork: Bool, unreadable: [String] = [],
-                        linkedGit: Bool = false) -> String {
+                        linkedGit: Bool = false, allowLocalhost: Bool = false) -> String {
         let readDenies = unreadable.compactMap(readDenyRegex).map { #"(regex #"\#($0)")"# }.joined(separator: " ")
         let unreadableRules = readDenies.isEmpty ? "" : """
 
@@ -137,8 +150,21 @@ public struct SandboxPolicy: Codable, Sendable, Hashable {
             \(objectDeny)
             (deny user-preference-write (with message (param "TAG")))
             (deny appleevent-send (with message (param "TAG")))
-            \(allowNetwork ? "" : #"(deny network* (with message (param "TAG")))"#)\(unreadableRules)
+            \(allowNetwork ? "" : Self.networkRules(localhost: allowLocalhost))\(unreadableRules)
             """
+    }
+
+    /// With network off: none, but Unix sockets may be created in the temp folder (not connected to), and with
+    /// `localhost`, TCP to and from this Mac.
+    static func networkRules(localhost: Bool) -> String {
+        #"""
+        (deny network* (with message (param "TAG")))
+            (allow network-bind (local unix-socket (subpath (param "TMPDIR"))))
+        """# + (localhost ? #"""
+
+            (allow network-outbound (remote ip "localhost:*"))
+            (allow network-bind network-inbound (local ip "localhost:*"))
+        """# : "")
     }
 
     /// `path` and every folder above it.
@@ -169,7 +195,8 @@ public struct SandboxPolicy: Codable, Sendable, Hashable {
         let pinned = Set(([Self.realPath(workspace)] + extras + readOnlyPaths).flatMap(Self.withAncestors)).sorted()
         for (i, p) in pinned.enumerated() { params.append(("PINNED\(i)", p)) }
         return [Self.executable, "-p", Self.profile(extraCount: extras.count, readOnlyCount: readOnlyPaths.count, pinnedCount: pinned.count,
-                                                         allowNetwork: allowNetwork, unreadable: unreadable, linkedGit: linked != nil)]
+                                                         allowNetwork: allowNetwork, unreadable: unreadable, linkedGit: linked != nil,
+                                                         allowLocalhost: allowLocalhost)]
             + params.flatMap { ["-D", "\($0.0)=\($0.1)"] } + argv
     }
 
@@ -292,7 +319,8 @@ extension SandboxPolicy {
     /// What the model is told about the sandbox, in the system prompt.
     public var promptText: String {
         "Commands run in a sandbox: they can write only inside the project and temp directories"
-            + (allowNetwork ? "" : ", and have no network (so no package installs or downloads)")
+            + (allowNetwork ? "" : ", and have no network" + (allowLocalhost ? " except to this Mac (localhost)" : "")
+                + " (so no package installs or downloads)")
             + ". If a task needs more than that, tell the user instead of working around it."
     }
 }

@@ -41,6 +41,12 @@ struct ToolCallCard: View {
                         .lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 8)
                     if let stats = diffStats { Text(stats).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
+                    if let checks = info?.checks, !checks.isEmpty {
+                        let failed = checks.contains(where: \.failed)
+                        Label(failed ? "check failed" : "checked", systemImage: failed ? "xmark.octagon" : "checkmark.seal")
+                            .font(.caption2).foregroundStyle(failed ? Color.red : Color.secondary)
+                            .help(checks.map { ($0.failed ? "Failed: " : "Passed: ") + $0.command }.joined(separator: "\n"))
+                    }
                     if let info, info.truncated, !isCommand {
                         Text(call.name == "read_file" ? "partial" : "truncated").font(.caption2).foregroundStyle(.secondary)
                     }
@@ -59,6 +65,11 @@ struct ToolCallCard: View {
                     .font(.caption).foregroundStyle(info?.denied == true ? Color.orange : Color.red).lineLimit(2)
                     .padding(.horizontal, 10).padding(.bottom, 6)
             }
+            if !expanded, let failed = info?.checks?.first(where: \.failed) {
+                Text(Self.checkLine(failed))
+                    .font(.caption.monospaced()).foregroundStyle(.red).lineLimit(2)
+                    .padding(.horizontal, 10).padding(.bottom, 6)
+            }
             // Running commands stay open so their output is visible as it arrives.
             if expanded || (running && (isCommand || isTask)) {
                 Divider()
@@ -75,6 +86,14 @@ struct ToolCallCard: View {
                 .padding(10).frame(maxWidth: .infinity, alignment: .leading)
         } else if isEdit, let diff = info?.display, !isError {
             DiffView(diff: diff).padding(6)
+            ForEach(Array((info?.checks ?? []).enumerated()), id: \.offset) { _, check in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(Self.checkLine(check)).font(.caption.monospaced())
+                        .foregroundStyle(check.failed ? Color.red : Color.secondary)
+                    if let output = check.output, !output.isEmpty { CommandOutput(text: output, live: false) }
+                }
+                .padding(.horizontal, 6).padding(.bottom, 6)
+            }
         } else if isCommand || isTask {
             CommandOutput(text: running ? (liveOutput ?? "") : (info?.display ?? result?.content ?? ""), live: running)
             if isTask, let run = info?.subagentRun, let sessionID {
@@ -103,8 +122,16 @@ struct ToolCallCard: View {
 
     private var borderColor: Color {
         if info?.denied == true { return .orange.opacity(0.5) }
-        if isError { return .red.opacity(0.4) }
+        if isError || info?.checkFailed == true { return .red.opacity(0.4) }
         return .clear
+    }
+
+    /// "✗ check failed (exit 1): swift build" (`EditChecks`).
+    static func checkLine(_ check: EditCheckResult) -> String {
+        guard check.failed else { return "✓ check passed: " + check.command }
+        let how = check.timedOut == true ? "timed out" : "failed (exit \(check.exitCode.map(String.init) ?? "?"))"
+        return "✗ check \(how): " + check.command
+            + (check.stopped == true ? " — failed \(EditChecks.maxFailures) times in a row, not run again this run" : "")
     }
 
     private var diffStats: String? {
@@ -159,7 +186,7 @@ struct ToolCallCard: View {
         case "task": "person.2"
         case "skill": "book"
         case "ask_user": "questionmark.bubble"
-        case let n where n.hasPrefix("mcp__"): "puzzlepiece.extension"
+        case let n where n.hasPrefix("mcp__") || n == "mcp_call" || n == "mcp_search": "puzzlepiece.extension"
         default: "wrench.and.screwdriver"
         }
     }

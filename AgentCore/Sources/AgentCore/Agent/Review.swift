@@ -223,6 +223,36 @@ public enum ReviewRouting {
     }
 }
 
+/// What a review reads its change from (USABILITY_PLAN.md U11): the session's snapshots, the repository against a git
+/// base (what isn't committed, a branch's work), or one commit. The git ones only read: the tree isn't touched.
+public enum ReviewTarget: Sendable, Hashable {
+    case snapshots(ProjectSnapshots.Scope)
+    /// `.branch("")`: the repository's default branch.
+    case git(GitRepo.DiffBase)
+    case commit(String)
+
+    /// From `/review`'s words (after any `-m model`): "session", "uncommitted", "branch [name]", "commit <ref>";
+    /// nothing is the latest run.
+    public static func parse(_ words: [String]) -> ReviewTarget {
+        guard let first = words.first?.lowercased() else { return .snapshots(.lastRun) }
+        if first == "commit" { return .commit(words.dropFirst().first ?? "HEAD") }
+        if first.count >= 2, "uncommitted".hasPrefix(first) { return .git(.uncommitted) }
+        if first.count >= 2, "branch".hasPrefix(first) { return .git(.branch(words.dropFirst().first ?? "")) }
+        return first.hasPrefix("s") ? .snapshots(.session) : .snapshots(.lastRun)
+    }
+
+    /// "the uncommitted changes", "the branch's work since main", "commit 1a2b3c4", for messages.
+    public var label: String {
+        switch self {
+        case .snapshots(.session): "this session's change"
+        case .snapshots: "the latest change"
+        case .git(.uncommitted): "the uncommitted changes"
+        case .git(.branch(let name)): name.isEmpty ? "the branch's work" : "the branch's work since \(name)"
+        case .commit(let ref): "commit \(ref)"
+        }
+    }
+}
+
 /// What a review of a session's work reads, for a scope (`/review`, the Changes tab).
 public struct ReviewInput: Sendable {
     public var request: String
@@ -275,6 +305,47 @@ public struct ReviewInput: Sendable {
         var input = ReviewInput(request: request, report: report, checks: checks, diff: diff, run: scope == .session ? nil : inScope.last)
         input.vendors = vendors
         return input
+    }
+
+    /// For any target: snapshots as `gather(scope:)`; a git base or a commit from the repository at `root`. A git
+    /// review isn't one run's, so it records no judgment (`run` is nil); its request is the session's latest, or for a
+    /// commit, the commit's message.
+    public static func gather(_ target: ReviewTarget, session: Session, snapshots: ProjectSnapshots?, root: URL?) async throws -> ReviewInput {
+        let mains = session.runs.filter { $0.agent == "main" }
+        let vendors = Set(mains.map { ModelVendor.of($0.setup.model, endpoint: nil) })
+        switch target {
+        case .snapshots(let scope):
+            return try await gather(scope: scope, session: session, snapshots: snapshots)
+        case .git(var base):
+            guard let root, GitRepo(root: root).exists else { throw ReviewError(message: "This project isn't a git repository.") }
+            let repo = GitRepo(root: root)
+            if case .branch("") = base {
+                guard let name = await repo.defaultBranch() else { throw ReviewError(message: "Name the branch to compare with: /review branch <name>.") }
+                base = .branch(name)
+            }
+            let diff = try await repo.patch(base)
+            let what = ReviewTarget.git(base).label
+            let request = (session.lastRequest?.content).map { "The session's latest request (the review covers \(what), which may include other work):\n\n" + $0 }
+                ?? "No request given: review \(what) on their own merits."
+            var input = ReviewInput(request: request, report: nil, checks: [], diff: diff, run: nil)
+            input.vendors = vendors
+            return input
+        case .commit(let ref):
+            guard let root, GitRepo(root: root).exists else { throw ReviewError(message: "This project isn't a git repository.") }
+            let repo = GitRepo(root: root)
+            guard !ref.hasPrefix("-"),
+                  let hash = (try? await repo.git(["rev-parse", "--verify", "--quiet", ref + "^{commit}"]))?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !hash.isEmpty else { throw ReviewError(message: "There's no commit \(ref).") }
+            let message = try await repo.git(["log", "-1", "--format=%B", hash]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let diff = try await repo.git(["show", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--format=", hash])
+            return ReviewInput(request: "Commit \(hash.prefix(10)), whose message says:\n\n" + message, report: nil, checks: [],
+                               diff: diff.trimmingCharacters(in: .newlines) + "\n", run: nil)
+        }
+    }
+
+    public struct ReviewError: Error, LocalizedError, Sendable {
+        public let message: String
+        public var errorDescription: String? { message }
     }
 
     /// Leaves out of the diff the files Settings withholds from remote models (for a reviewer that isn't local).

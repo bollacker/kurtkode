@@ -21,7 +21,28 @@ public final class CLISession: @unchecked Sendable {
     public var mode: PermissionMode
     public var maxSteps: Int
     public var sandboxUse: SandboxUse?
+    /// --sandbox-localhost (U13); Settings can turn it on too.
+    public var sandboxLocalhost = false
+    /// --auto-commit (U18); Settings can turn it on too.
+    public var autoCommit = false
+    /// False with --no-readonly-auto (U0); Settings can turn it off too.
+    public var readOnlyWithoutAsking = true
+    public var testsWithoutAsking = true
+    public var sandboxedWithoutAsking = false
     public var subagentsEnabled = true
+    /// The research run the next send starts (`startResearch`); taken by that send's run.
+    public var research: ResearchRun?
+    /// The goal or loop the next sends belong to (U16): each run gets what it has left as its limits.
+    public var repeating: RepeatRun?
+    /// `--limit` with -p: dollars a run may spend, over Settings' run limit (a scheduled run always sets one, D5).
+    public var costLimit: Double?
+    /// The last run's meter, read after it: what it spent and which limit it reached.
+    public private(set) var lastMeter: CostMeter?
+    /// `--compact-at` for this process's runs, over Settings' (`RunSettings.compactForCost`).
+    public var compactAt: String?
+    /// `--worker` and `--routing` for this process's runs.
+    public var workerSpec: String?
+    public var routing = StepRouting.off
     /// Someone is at the terminal (not `-p`, not piped input): the run may pause, so it gets the longer cache.
     public var interactive = true
     /// --no-builtin-skills turns them off for this process, whatever Settings says.
@@ -83,12 +104,22 @@ public final class CLISession: @unchecked Sendable {
         shell = ShellState(cwd: root)
         mode = options.mode ?? settings.defaultMode
         maxSteps = options.maxSteps ?? settings.run.maxSteps
+        costLimit = options.costLimit
+        sandboxLocalhost = options.sandboxLocalhost
+        autoCommit = options.autoCommit
         sandboxUse = options.sandbox
+        readOnlyWithoutAsking = options.readOnlyWithoutAsking
+        testsWithoutAsking = options.testsWithoutAsking
+        sandboxedWithoutAsking = options.sandboxedWithoutAsking
         subagentsEnabled = options.subagents
         builtinSkillsEnabled = options.builtinSkills
         skillRouting = options.skillRouting
         interactive = !options.printMode && isatty(STDIN_FILENO) == 1
         reasoning = options.reasoning
+        compactAt = options.compactAt
+        workerSpec = options.worker
+        routing = options.routing ?? (options.worker == nil ? .off : .followThrough)
+        if let spec = workerSpec { _ = try CLIOptions.resolveModel(spec, settings: settings) }   // a bad spec fails now, not at the first run
 
         var existing: Session?
         if options.continueLast || options.resume != nil {
@@ -170,7 +201,7 @@ public final class CLISession: @unchecked Sendable {
             let thinks = session.messages.last(where: { $0.role == .assistant && $0.meta != nil })?.native.map { n in
                 n.api == .anthropic && (n.blocks.arrayValue ?? []).contains { if case .object(let b) = $0 { b["type"] == "thinking" } else { false } }
             } ?? false
-            note = PriceList.switchNote(promptTokens: used, api: e.kind.api, model: m, fromThinking: thinks,
+            note = PriceList.switchNote(promptTokens: used, api: e.api, model: m, fromThinking: thinks,
                                         cacheHour: settings.run.cacheHour(interactive: interactive).main)
         }
         endpoint = e
@@ -235,9 +266,10 @@ public final class CLISession: @unchecked Sendable {
 
     /// Reads the MCP config and starts the servers the user trusts; returns project servers that wait for
     /// approval, for the frontend to ask about.
-    public func startMCP() async -> [MCPHub.Status] {
+    public func startMCP(extra: [MCPServerEntry] = []) async -> [MCPHub.Status] {
         let hub = MCPHub(workspace: workspace.root, approvals: settings.mcpApprovals)
         self.hub = hub
+        if !extra.isEmpty { await hub.setExtra(extra) }
         await hub.reload()
         await hub.waitForStartup()
         return await hub.statusList.filter { $0.state == .needsApproval }
@@ -335,7 +367,32 @@ public final class CLISession: @unchecked Sendable {
             try await append(m)
             onEvent(m.role == .assistant ? .assistant(m) : .toolFinished(m))
         }
-        return await run(tools: tools)
+        // U18: what had uncommitted changes before the run, so only the run's own edits are committed after it.
+        let committing = autoCommit || settings.run.autoCommit
+        let from = session.messages.count
+        let dirtyBefore = committing ? await AutoCommit.dirty(workspace.root) : nil
+        let stop = await run(tools: tools)
+        if committing, stop == .completed {
+            let changed = AutoCommit.changedFiles(Array(session.messages.dropFirst(from)), root: workspace.root)
+            if let note = await AutoCommit.commit(root: workspace.root, changed: changed, dirtyBefore: dirtyBefore, request: text,
+                                                  model: session.model, trailer: settings.run.autoCommitTrailer) {
+                onEvent(.status(note))
+            }
+        }
+        return stop
+    }
+
+    /// What the session has spent so far, its subagent runs included, as the limits count it (U16).
+    public func spentSoFar() async -> Double {
+        CostMeter.counted(session, runs: await store.ownSubagentRuns(of: session.header))
+    }
+
+    /// A goal's check command (U16): the user's own, run as `!command` runs (no approval, no sandbox), without adding
+    /// to the conversation; a failure goes into the goal's next message.
+    public func runCheck(_ command: String) async -> RepeatRun.CheckResult {
+        let m = await UserShell.run(command, workspace: workspace, shell: shell)
+        let code = m.userCommand?.exitCode
+        return RepeatRun.CheckResult(passed: code == 0, output: m.userCommand?.output ?? m.content, exitCode: code)
     }
 
     /// Runs a command for the user (`!command`) and adds its output to the conversation.
@@ -398,7 +455,7 @@ public final class CLISession: @unchecked Sendable {
             onEvent(.cost(e))
         }
         let answer = await SideQuestion.ask(question, messages: messages ?? [], client: client(), model: session.model,
-                                            limits: settings.run.limits(for: profile, api: endpoint.kind.api), costs: costs)
+                                            limits: settings.run.limits(for: profile, api: endpoint.api), costs: costs)
         return answer ?? "The side question got no answer."
     }
 
@@ -478,9 +535,9 @@ public final class CLISession: @unchecked Sendable {
     func systemPrompt(tools: [any Tool]) async -> String {
         let text = await prompt.text(workspace: workspace, tools: tools, mode: mode, sandbox: sandbox,
                                      userPrompt: settings.run.systemPrompt, addendum: profile.promptAddendum,
-                                     style: settings.run.style(for: endpoint.kind.api), subagents: subagentsEnabled && !tools.isEmpty,
+                                     style: settings.run.style(for: endpoint.api), subagents: subagentsEnabled && !tools.isEmpty,
                                      skills: !tools.isEmpty && !Skills.load(root: root, builtin: builtinSkills).isEmpty,
-                                     recorded: session.recordedPrompt)
+                                     modeInNote: true, recorded: session.recordedPrompt)
         if let r = prompt.takeRecord() {
             session.recordedPrompt = r
             session.systemPrompt = r.text
@@ -490,14 +547,25 @@ public final class CLISession: @unchecked Sendable {
     }
 
     /// As Settings says, unless --sandbox overrides when it applies (the extra paths and network still come from Settings).
-    var sandbox: SandboxPolicy? { settings.run.sandbox(for: mode, use: sandboxUse) }
+    var sandbox: SandboxPolicy? { runSettings.sandbox(for: mode, use: sandboxUse) }
+
+    /// Settings' run settings with this process's overrides that shape the sandbox.
+    var runSettings: RunSettings {
+        var r = settings.run
+        r.sandboxLocalhost = r.sandboxLocalhost || sandboxLocalhost
+        return r
+    }
 
     /// The built-in skills folder, when Settings and the command line allow them.
     public var builtinSkills: URL? { Skills.builtin(builtinSkillsEnabled && settings.run.builtinSkills) }
 
     private func run(tools builtIn: [any Tool]) async -> AgentStop? {
-        var run = settings.run
+        var run = runSettings
         run.builtinSkills = builtinSkills != nil
+        run.readOnlyWithoutAsking = run.readOnlyWithoutAsking && readOnlyWithoutAsking
+        run.testsWithoutAsking = run.testsWithoutAsking && testsWithoutAsking
+        run.sandboxedWithoutAsking = run.sandboxedWithoutAsking || sandboxedWithoutAsking
+        if let costLimit { run.runCostLimit = costLimit }
         let approve = approve
         var subagentModel: SubagentModelResolver?
         let main = endpoint, mainModel = session.model
@@ -509,7 +577,7 @@ public final class CLISession: @unchecked Sendable {
         }
         let turn = TurnKey(session.lastRequest?.id ?? UUID())
         var setup = SessionRun(session: session, store: store, settings: run, profile: profile, endpointID: endpoint.id,
-                               api: endpoint.kind.api, permissionRules: loadPermissionRules(),
+                               api: endpoint.api, permissionRules: loadPermissionRules(),
                                mode: mode, rules: sessionRules, tools: builtIn, workspace: workspace, shell: shell,
                                contextLimit: contextLimit, sandbox: sandbox,
                                turn: turn,
@@ -517,6 +585,9 @@ public final class CLISession: @unchecked Sendable {
                                approve: { await approve($0) }, hooks: loadHooks(), subagentModel: subagentModel,
                                maxSteps: maxSteps, sandboxUse: sandboxUse, interactive: interactive)
         setup.config.subagents?.control = subagentControl
+        setup.config.ruleSaver = RuleSaver(root: workspace.root, approvals: permissionApprovals)
+        if let r = research { setup.research(r) }
+        if let r = repeating { setup.repeating(r) }
         if let take = takeQueued {
             let workspace = workspace, shell = shell
             // As in the app: edits after a queued message are snapshotted under it.
@@ -575,10 +646,33 @@ public final class CLISession: @unchecked Sendable {
             setup.config.fallback = FallbackModel(client: makeClient(e, settings.apiKey(for: e)), model: ref.model,
                                                   historyShape: p.history, temperature: p.temperature, endpointID: e.id)
         }
-        if let hub { setup.config.tools += await hub.allTools }
+        if let spec = workerSpec, routing != .off, let resolved = try? CLIOptions.resolveModel(spec, settings: settings) {
+            let (e, m) = resolved
+            let p = settings.profile(e.id, m)
+            setup.config.worker = WorkerModel(client: makeClient(e, settings.apiKey(for: e)), model: m, historyShape: p.history,
+                                              reasoningEffort: p.reasoning, endpointID: e.id, sendImages: acceptsImages)
+            setup.config.routing = routing
+        }
+        if endpoint.kind == .chatgpt, let r = settings.pool.planLimitFallback(endpoints: settings.endpoints) {
+            let p = settings.profile(r.endpoint.id, r.model)
+            setup.config.planLimitFallback = FallbackModel(client: makeClient(r.endpoint, settings.apiKey(for: r.endpoint)), model: r.model,
+                                                           historyShape: p.history, temperature: p.temperature, endpointID: r.endpoint.id)
+        }
+        // The MCP servers' tools, each by name or behind mcp_search and mcp_call (U6), with a note listing deferred ones.
+        var mcpNote: String?
+        if let hub {
+            let offer = await hub.offer(mode: run.mcpToolMode, history: session.messagesInContext)
+            setup.config.tools += offer.tools
+            mcpNote = offer.note
+        }
         await setup.countSubagentSpending(session: session, store: store)
         await setup.countDailySpending(settings: run, store: store, workspace: session.header.workspace, main: endpoint)
         let system = await systemPrompt(tools: setup.offeredTools)
+        var costSettings = run
+        if let compactAt { costSettings.compactForCost = compactAt }
+        await setup.capContextForCost(settings: costSettings, client: client(), model: session.model, session: session,
+                                      fixedTokens: TokenEstimator().tokens([.system(system)], tools: setup.offeredTools.map(\.definition)),
+                                      interactive: interactive)
         // The skill router (by default for OpenAI-compatible servers): which skill fits the request, said after it.
         var history = setup.history
         final class Routed: @unchecked Sendable { let lock = NSLock(); var costs: [CostEntry] = [] }
@@ -591,11 +685,15 @@ public final class CLISession: @unchecked Sendable {
         }
         // A resumed session keeps its prompt; the date and git status it states go after the user's message.
         let serverNote = await hub?.instructionNote(alreadySent: session.messagesInContext).map(FrozenSystemPrompt.noteMessage)
-        for m in [prompt.takeNote().map(FrozenSystemPrompt.noteMessage), routeNote, serverNote].compactMap({ $0 }) {
+        // The mode's rules, when they changed (or the session is new): a note, so the prompt stays the same.
+        let modeNote = prompt.takeModeNote(history: history).map(FrozenSystemPrompt.noteMessage)
+        for m in [modeNote, prompt.takeNote().map(FrozenSystemPrompt.noteMessage), routeNote, serverNote,
+                  mcpNote.map(FrozenSystemPrompt.noteMessage)].compactMap({ $0 }) {
             try? await append(m)
             history.append(m)
         }
         let config = setup.config
+        lastMeter = config.costMeter
 
         final class Box: @unchecked Sendable {
             let lock = NSLock()
@@ -666,8 +764,43 @@ public final class CLISession: @unchecked Sendable {
             } catch { return "\(error.localizedDescription)" }
         }
         guard let snaps = store.snapshots(for: root) else { return "There are no snapshots for this folder." }
+        if words.first == "parts" { return await diffParts(words.dropFirst().first?.hasPrefix("s") == true ? .session : .lastRun) }
         let scope: ProjectSnapshots.Scope = arguments.lowercased().hasPrefix("s") ? .session : .lastRun
-        do { return try await snaps.report(session: session.header.id, scope: scope) } catch { return "\(error.localizedDescription)" }
+        do {
+            let report = try await snaps.report(session: session.header.id, scope: scope)
+            return report + (report.hasPrefix("No snapshots") ? "" : "\n\n(/diff parts numbers each part; /diff revert N reverts one.)")
+        } catch { return "\(error.localizedDescription)" }
+    }
+
+    /// The parts (hunks) of a scope's change, numbered for `/diff revert N` (U10).
+    public func parts(_ scope: ProjectSnapshots.Scope) async throws -> (from: String, parts: [ProjectSnapshots.Part])? {
+        guard let snaps = store.snapshots(for: root) else { return nil }
+        return try await snaps.parts(session: session.header.id, scope: scope)
+    }
+
+    /// `/diff parts [session]`: each part with its number, file, header and first lines.
+    func diffParts(_ scope: ProjectSnapshots.Scope) async -> String {
+        do {
+            guard let found = try await parts(scope) else { return "No snapshots in this session yet: they're taken when a run starts and ends." }
+            guard !found.parts.isEmpty else { return "No changed lines in modified files." + " New, deleted and renamed files revert whole (/rewind)." }
+            var out = ["Parts of " + (scope == .session ? "this session's" : "the latest run's") + " change (/diff revert N reverts one):"]
+            for (i, p) in found.parts.enumerated() {
+                out.append("  \(i + 1). \(p.change.path)  \(p.hunk.first ?? "")" + (p.revertable ? "" : "  (changed again since: revert the whole file)"))
+                let body = p.hunk.dropFirst().filter { $0.hasPrefix("+") || $0.hasPrefix("-") }
+                for line in body.prefix(8) { out.append("       " + String(line.hasSuffix("\r") ? line.dropLast() : line)) }
+                if body.count > 8 { out.append("       … \(body.count - 8) more changed lines") }
+            }
+            return out.joined(separator: "\n")
+        } catch { return "\(error.localizedDescription)" }
+    }
+
+    /// Reverts part `number` (from 1) of a scope's change, as `/diff parts` numbers them.
+    public func revertPart(_ part: ProjectSnapshots.Part, from: String) async -> String {
+        guard let snaps = store.snapshots(for: root) else { return "There are no snapshots for this folder." }
+        do {
+            try await snaps.revertHunk(session: session.header.id, from: from, change: part.change, hunk: part.hunk)
+            return "Reverted that part of \(part.change.path)."
+        } catch { return "\(error.localizedDescription)" }
     }
 
     // MARK: Escalation (A4)
@@ -700,7 +833,7 @@ public final class CLISession: @unchecked Sendable {
         let context = session.messages.last(where: { $0.meta?.usage != nil })?.meta?.usage?.totalTokens
         guard var offer = Escalation.offer(run: run?.id, reasons: reasons, source: source, endpoint: fromEndpoint, model: fromModel,
                                            pool: settings.pool, endpoints: settings.endpoints, contextTokens: context,
-                                           changedFiles: run?.snapshots?.changed == true, unknownTier: unknownTier, price: { r in PriceList.price(api: r.endpoint.kind.api, model: r.model) })
+                                           changedFiles: run?.snapshots?.changed == true, unknownTier: unknownTier, price: { r in PriceList.price(api: r.endpoint.api, model: r.model) })
         else { return nil }
         // A listed price (OpenRouter's model list needs no key, so none is read for it).
         if offer.estimate == nil, let to = settings.endpoint(offer.toEndpointID), to.kind == .openai,
@@ -768,13 +901,81 @@ public final class CLISession: @unchecked Sendable {
     /// latest run's change, or the session's; its verdict is kept as a judgment of the run (not for a whole session).
     /// Returns the text to show and the review.
     /// `using`: the reviewer already chosen (decision 4's review on the offer's model) and whether it is remote.
+    /// `/check-citations FILE [-m endpoint:model]` (U2c): checks a report's citations and writes the results into it. The
+    /// judge, where a quote doesn't settle a citation, is the session's model unless `-m` names another.
+    public func checkCitations(_ arguments: String, progress: @escaping @Sendable (String) async -> Void = { _ in }) async -> (text: String, report: CitationCheck.Report?) {
+        var words = arguments.split(separator: " ").map(String.init)
+        var named: String?
+        if let i = words.firstIndex(of: "-m"), i + 1 < words.count { named = words[i + 1]; words.removeSubrange(i...(i + 1)) }
+        var path = words.joined(separator: " ").trimmingCharacters(in: .whitespaces)
+        if path.hasPrefix("@") { path.removeFirst() }
+        guard !path.isEmpty else { return ("Give the report to check: /check-citations FILE [-m endpoint:model]", nil) }
+        path = (path as NSString).expandingTildeInPath
+        let file = path.hasPrefix("/") ? URL(fileURLWithPath: path) : root.appending(path: path)
+        guard FileManager.default.fileExists(atPath: file.path) else { return ("There's no \(path).", nil) }
+        let judge: SubagentModel?
+        if let named {
+            guard let colon = named.firstIndex(of: ":"), settings.endpoint(named: String(named[..<colon])) != nil else {
+                return ("No endpoint named \(named.split(separator: ":").first.map(String.init) ?? named); give endpoint:model (`kurtkode endpoint list`).", nil)
+            }
+            guard let (e, m) = try? CLIOptions.resolveModel(named, settings: settings) else { return ("Couldn't find \(named).", nil) }
+            judge = Self.model(ModelRef(endpointID: e.id, model: m), settings: settings, makeClient: makeClient)
+        } else {
+            judge = Self.model(ModelRef(endpointID: endpoint.id, model: session.model), settings: settings, makeClient: makeClient)
+        }
+        let costs = judge.map { j in
+            CostSink(scope: CostScope(run: nil, agent: "main", userMessage: nil), endpointID: j.endpointID,
+                     emit: { [weak self] e in await self?.addCost(e) })
+        }
+        do {
+            let report = try await CitationCheck.check(file: file, judge: judge, costs: costs, limits: settings.run.limits(for: profile),
+                                                       progress: progress)
+            let real = file.resolvingSymlinksInPath().path, base = root.resolvingSymlinksInPath().path
+            let shown = real.hasPrefix(base + "/") ? String(real.dropFirst(base.count + 1)) : file.path
+            var lines = ["\(shown): \(report.summary)."]
+            for r in report.results where !r.isGood {
+                let detail = r.unreachable ?? r.reason ?? r.judgeProblem
+                lines.append("  \(r.item.number.map { "[\($0)]" } ?? "link") line \(r.item.line): \(r.label)" + (detail.map { " — " + $0 } ?? ""))
+            }
+            if !report.results.isEmpty { lines.append("The results are in its \"## Citation check\" section; claims that aren't verified or supported are marked in the text.") }
+            return (lines.joined(separator: "\n"), report)
+        } catch { return ("Couldn't check \(path): \(error.localizedDescription)", nil) }
+    }
+
+    /// `/research [--limit DOLLARS] question` (U2): the run to start, whose `prompt` the caller sends; or why it can't.
+    /// It stays set for that send's run; `finishResearch` clears it.
+    public func startResearch(_ arguments: String) -> (run: ResearchRun?, refusal: String?) {
+        guard let (question, limit) = ResearchRun.parse(arguments) else {
+            return (nil, "Give the question: /research [--limit DOLLARS] <question>")
+        }
+        if let why = ResearchRun.unavailable(workspace: root, settings: settings.run, api: endpoint.api, mode: mode,
+                                             subagents: subagentsEnabled) { return (nil, why) }
+        let run = ResearchRun(question: question, report: ResearchRun.reportPath(question: question, root: root),
+                              limit: limit ?? settings.run.researchCostLimit)
+        research = run
+        return (run, nil)
+    }
+
+    /// After a research run: its report marked if cut short, and its citations checked by the session's model (U2c).
+    public func finishResearch(stop: AgentStop?, progress: @escaping @Sendable (String) async -> Void = { _ in }) async -> ResearchRun.Outcome? {
+        guard let run = research else { return nil }
+        research = nil
+        let judge = Self.model(ModelRef(endpointID: endpoint.id, model: session.model), settings: settings, makeClient: makeClient)
+        let costs = judge.map { j in
+            CostSink(scope: CostScope(run: nil, agent: "main", userMessage: nil), endpointID: j.endpointID,
+                     emit: { [weak self] e in await self?.addCost(e) })
+        }
+        return await run.finish(root: root, stop: stop, judge: judge, costs: costs, limits: settings.run.limits(for: profile),
+                                progress: progress)
+    }
+
     public func review(_ arguments: String, using preset: (model: SubagentModel, remote: Bool)? = nil) async -> (text: String, review: CodeReview?) {
         var words = arguments.split(separator: " ").map(String.init)
         var named: String?
         if let i = words.firstIndex(of: "-m"), i + 1 < words.count { named = words[i + 1]; words.removeSubrange(i...(i + 1)) }
-        let scope: ProjectSnapshots.Scope = words.first?.lowercased().hasPrefix("s") == true ? .session : .lastRun
+        let target = ReviewTarget.parse(words)
         do {
-            var input = try await ReviewInput.gather(scope: scope, session: session, snapshots: store.snapshots(for: root))
+            var input = try await ReviewInput.gather(target, session: session, snapshots: store.snapshots(for: root), root: root)
             guard !input.diff.isEmpty || input.run != nil else { return ("Nothing to review yet.", nil) }
             let reviewer: SubagentModel?, remote: Bool
             if let preset {
@@ -896,7 +1097,7 @@ public final class CLISession: @unchecked Sendable {
     /// (`SubagentRouting`). Only models that are ready are used (the command line doesn't load extra models).
     static func subagentModel(_ agent: AgentDefinition, card: TaskCard, main: Endpoint, mainModel: String, settings: AppSettings,
                               makeClient: ClientFactory) -> SubagentModel? {
-        if agent.model == nil, settings.run.subagentModel == nil, settings.run.subagentAutomatic {
+        if SubagentRouting.routed(agent, settings: settings.run) {
             return SubagentRouting.automatic(card: card, main: main, mainModel: mainModel, pool: settings.pool,
                                              endpoints: settings.endpoints).map { model($0, settings: settings, makeClient: makeClient) }
         }

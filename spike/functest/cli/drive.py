@@ -1,7 +1,7 @@
 import fcntl, json, os, pty, re, select, signal, struct, sys, termios, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from vt import Term
-HERE = os.path.dirname(os.path.abspath(__file__)); BIN = os.path.expanduser("~/git/kurtkode/AgentCore/.build/debug/kurtkode")
+HERE = os.path.dirname(os.path.abspath(__file__)); BIN = os.environ.get("KK_BIN") or os.path.expanduser("~/git/kurtkode/AgentCore/.build/debug/kurtkode")
 UP, DOWN, ESC, ENTER, TAB, STAB, CTRLC, CTRLD, CTRLO, CTRLR = "\x1b[A", "\x1b[B", "\x1b", "\r", "\t", "\x1b[Z", "\x03", "\x04", "\x0f", "\x12"
 PASS = FAIL = 0
 ISOLATED = dict(os.environ, CFFIXED_USER_HOME=HERE + "/home", KURTKODE_NO_KEYCHAIN="1", TERM="dumb")

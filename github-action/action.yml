@@ -1,0 +1,57 @@
+name: kurtkode
+description: Run kurtkode on a prompt in the checked-out repository, once, with a dollar limit, and return its JSON result.
+author: kurtkode
+branding:
+  icon: terminal
+  color: gray-dark
+inputs:
+  prompt:
+    description: What to ask. A "/goal --limit DOLLARS …" or "/loop --limit DOLLARS --times N …" prompt runs as a goal or loop.
+    required: true
+  limit:
+    description: Dollars the run may spend (required; a scheduled or CI run goes unwatched). A /goal or /loop prompt also needs its own --limit.
+    required: true
+  model:
+    description: The model, as the endpoint names it (for example anthropic/claude-sonnet-4.5 on OpenRouter).
+    required: true
+  endpoint-url:
+    description: An OpenAI-compatible server, or api.anthropic.com or generativelanguage.googleapis.com.
+    default: https://openrouter.ai/api/v1
+  api-key:
+    description: The endpoint's API key. Pass a secret; it reaches kurtkode only through its environment.
+    required: true
+  mode:
+    description: ask | edits | plan | auto. Nobody approves anything in CI, so ask refuses edits and commands that need approval.
+    default: edits
+  max-steps:
+    description: Model turns before the run stops (empty for kurtkode's default).
+    default: ''
+  time:
+    description: Stop the run after this long (30m, 2h).
+    default: 30m
+  kurtkode-bin:
+    description: A kurtkode program already on the runner; empty builds it from this action's checkout (macOS runner with Swift 6).
+    default: ''
+outputs:
+  result:
+    description: kurtkode's JSON result (--output json).
+    value: ${{ steps.run.outputs.result }}
+  exit-code:
+    description: 0 done (or the goal met), 1 stopped or failed, 130 stopped at the time limit.
+    value: ${{ steps.run.outputs.exit-code }}
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/run.sh"'
+      env:
+        KK_PROMPT: ${{ inputs.prompt }}
+        KK_LIMIT: ${{ inputs.limit }}
+        KK_MODEL: ${{ inputs.model }}
+        KK_ENDPOINT_URL: ${{ inputs.endpoint-url }}
+        KK_API_KEY: ${{ inputs.api-key }}
+        KK_MODE: ${{ inputs.mode }}
+        KK_MAX_STEPS: ${{ inputs.max-steps }}
+        KK_TIME: ${{ inputs.time }}
+        KK_BIN: ${{ inputs.kurtkode-bin }}

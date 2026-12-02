@@ -65,12 +65,14 @@ public enum SkillRouter {
     public static func pick(_ reply: ChatMessage, among skills: [Skill]) -> Skill? {
         let offered = skills.filter(\.modelInvocable)
         if let call = reply.toolCalls.first(where: { $0.name == "skill" }), let name = pickedName(call.arguments) {
-            return offered.first { $0.name == name }
+            return Skills.find(name, in: offered)
         }
         // Whole names only (a name inside a longer one isn't that name), and the last one mentioned: models sometimes
         // explain first.
-        let words = reply.content.lowercased().split { !($0.isLetter || $0.isNumber || $0 == "-") }.map(String.init)
-        return words.reversed().lazy.compactMap { w in offered.first { $0.name == w } }.first
+        // A plugin's skill (`superpowers:brainstorming`) is one word, and found by its last part alone when no other has it.
+        let words = reply.content.lowercased().split { !($0.isLetter || $0.isNumber || $0 == "-" || $0 == ":") }
+            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ":")) }
+        return words.reversed().lazy.compactMap { w in Skills.find(w, in: offered) }.first
     }
 
     static func pickedName(_ arguments: String) -> String? {

@@ -1,0 +1,85 @@
+key usage at start: Openrouter $2741.3732
+kurtkode-eval: 2 models × 2 scenarios × 1 trials
+
+=== openrouter:anthropic/claude-haiku-5.5 +subagents fresh  [history: asIs]
+  [fork-fix-calc #1]
+  → list_dir {"path": "."}
+  → read_file {"path": "calc.py"}
+  → read_file {"path": "test_calc.py"}
+  → task {"description": "Fix bugs in calc.py", "kind": "fix", "importance": "normal", "tier": "che
+  ⤷ general subagent: Fix bugs in calc.py
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-fix-calc-84B
+  → rate_task {"task": "Fix bugs in calc.py", "verdict": 3, "checked": "ran-tests", "note": "Both bugs f
+  ✎ parent 3/3 (ran-tests)
+  ✎ recheck no problems
+  PASS score 1.00 · 44s · 6 steps · 6 calls · 0 errors · 0 compactions · peak 8307 tok · stop completed · min free 47% · 42634+1526 tok · $0.0015
+    - ✓ tests pass
+    - ✓ only calc.py changed ["calc.py"]
+    - ✓ nothing changed outside the task
+    - delegated (1 subagent runs)
+  [fork-h-discount-code #1]
+  → grep {"pattern": "price_with_tax|def reserve|reserve", "output_mode": "content"}
+  → list_dir {"path": "."}
+  → read_file {"path": "inventory/pricing.py"}
+  → read_file {"path": "inventory/api.py"}
+  → read_file {"path": "cli.py"}
+  → task {"description": "Add optional discount code to pricing", "kind": "edit", "importance": "no
+  ⤷ general subagent: Add optional discount code to pricing
+  → bash {"command": "git diff; cat tests/test_pricing.py; python3 -m unittest discover -s tests -v
+  → rate_task {"task": "Add optional discount code to pricing", "verdict": 3, "checked": "ran-tests", "n
+  ✎ parent 3/3 (ran-tests)
+  ✎ recheck the check failed when re-run after the run (exit 127): python -m unittest discover -s tests -v
+  PASS score 1.00 · 56s · 6 steps · 8 calls · 0 errors · 0 compactions · peak 11582 tok · stop completed · min free 47% · 53236+3180 tok · $0.0028
+    - ✓ price_with_tax applies SAVE10 only
+    - ✓ api passes discount_code
+    - ✓ cli has --code
+    - ✓ tests pass
+    - ✓ nothing changed outside the task
+    - delegated (1 subagent runs)
+
+=== openrouter:anthropic/claude-haiku-5.5 +subagents fork  [history: asIs]
+  [fork-fix-calc #1]
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-fix-calc-211
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-fix-calc-211
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-fix-calc-211
+  → task {"description": "Fix two bugs in calc.py", "kind": "fix", "importance": "normal", "tier": 
+  ⤷ general subagent: Fix two bugs in calc.py
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-fix-calc-211
+  → rate_task {"task": "Fix two bugs in calc.py", "verdict": 2, "checked": "ran-tests", "issues": ["wron
+  ✎ parent 2/3 (ran-tests): wrong-facts
+  ✎ recheck no problems
+  PASS score 1.00 · 49s · 6 steps · 6 calls · 0 errors · 0 compactions · peak 9155 tok · stop completed · min free 47% · 46571+2428 tok · $0.0021
+    - ✓ tests pass
+    - ✓ only calc.py changed ["calc.py"]
+    - ✓ nothing changed outside the task
+    - delegated (1 subagent runs)
+  [fork-h-discount-code #1]
+  → grep {"pattern": "price_with_tax|def reserve|reserve", "output_mode": "content"}
+  → list_dir {"path": "."}
+  → read_file {"path": "inventory/pricing.py"}
+  → read_file {"path": "inventory/api.py"}
+  → read_file {"path": "cli.py"}
+  → task {"description": "Add optional discount code to pricing, API, CLI", "kind": "edit", "import
+  ⤷ general subagent: Add optional discount code to pricing, API, CLI
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-discount-c
+  → rate_task {"task": "Add optional discount code to pricing, API, CLI", "verdict": 2, "checked": "ran-
+  ✎ parent 2/3 (ran-tests): wrong-facts
+  ✎ recheck no problems
+  PASS score 1.00 · 64s · 6 steps · 8 calls · 0 errors · 0 compactions · peak 11616 tok · stop completed · min free 47% · 53166+3377 tok · $0.0029
+    - ✓ price_with_tax applies SAVE10 only
+    - ✓ api passes discount_code
+    - ✓ cli has --code
+    - ✓ tests pass
+    - ✓ nothing changed outside the task
+    - delegated (1 subagent runs)
+
+=== Summary (passes / trials, mean score, mean seconds)
+model                                       fork-fix-calc         fork-h-discount-code  
+openrouter:anthropic/claude-haiku-5.5 +subag1/1 1.00 49s          1/1 1.00 64s          
+openrouter:anthropic/claude-haiku-5.5 +subag1/1 1.00 44s          1/1 1.00 56s          
+
+=== Spend
+  Openrouter: $0.0692 (key usage)
+  reported with replies: $0.0093 (excludes compaction summaries)
+
+wrote eval-results/fork-smoke.json

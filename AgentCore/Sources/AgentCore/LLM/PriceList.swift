@@ -63,6 +63,32 @@ public enum PriceList {
                      long: long.map { rates($0[0], $0[1], $0[2]) }, perSearch: nil)
     }
 
+    /// OpenAI (developers.openai.com/api/docs/pricing, 2026-11-06), for the ChatGPT plan's requests: what they would
+    /// cost through the API, shown beside the plan's $0. From GPT-5.6 a cache write costs 1.25× the input price for 30
+    /// minutes (the five-minute slot here) and 2.5× for 12 hours (the hour slot); earlier models write for free.
+    static func o(_ input: Double, _ output: Double, _ cacheRead: Double, billsWrites: Bool = true) -> Price {
+        Price(standard: Rates(input: input, output: output, cacheRead: cacheRead,
+                              cacheWrite5m: billsWrites ? input * 1.25 : input, cacheWrite1h: billsWrites ? input * 2.5 : input),
+              longAbove: nil, long: nil, perSearch: nil)
+    }
+
+    static let openAI: [Entry] = [
+        Entry(model: "gpt-6.1-sol", price: o(2, 10, 0.10)),
+        Entry(model: "gpt-6.1-terra", price: o(1, 5, 0.05)),
+        Entry(model: "gpt-6-sol", price: o(2, 10, 0.20)),
+        Entry(model: "gpt-6-luna", price: o(0.10, 0.50, 0.01)),
+        Entry(model: "gpt-6-astra", price: o(10, 50, 1.0)),
+        Entry(model: "gpt-5.6-sol", price: o(4, 20, 0.40)),
+        Entry(model: "gpt-5.6-terra", price: o(2, 12, 0.20)),
+        Entry(model: "gpt-5.6-luna", price: o(0.20, 1.20, 0.02)),
+        Entry(model: "gpt-5.5", price: o(5, 30, 0.50, billsWrites: false)),
+        Entry(model: "gpt-5.4-mini", price: o(0.75, 4.50, 0.075, billsWrites: false)),
+        Entry(model: "gpt-5.4", price: o(2.50, 15, 0.25, billsWrites: false)),
+        Entry(model: "gpt-5.2", price: o(1.75, 14, 0.175, billsWrites: false)),
+        Entry(model: "gpt-5.1", price: o(1.25, 10, 0.125, billsWrites: false)),
+        Entry(model: "gpt-5", price: o(1.25, 10, 0.125, billsWrites: false)),
+    ]
+
     static let anthropic: [Entry] = [
         Entry(model: "claude-fable-5-1", price: a(10, 50, 0.25)),
         Entry(model: "claude-fable-5", price: a(10, 50, 1.00)),
@@ -110,6 +136,7 @@ public enum PriceList {
         switch api {
         case .anthropic: list = anthropic
         case .gemini: list = gemini
+        case .responses: list = openAI
         case .openai: return nil
         }
         let today = DayFormat.formatter().string(from: day)
@@ -158,7 +185,9 @@ public enum PriceList {
         } else if api == .openai {
             s += ": on a local model, a wait while it reads them; on a paid one, the full input price"
         }
-        s += "; switching back costs as much again."
+        // Each model keeps its own cache (the I8 probe): one that comes back within its TTL reads up to where it stopped.
+        s += "; switching back costs only what was added since, if the old model was asked within its cache's lifetime "
+            + "(5 minutes or an hour), and as much again after that."
         if fromThinking { s += " Claude's earlier thinking stays with the model that wrote it." }
         return s
     }

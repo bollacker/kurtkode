@@ -6,6 +6,9 @@ import UniformTypeIdentifiers
 /// Multi-line input: Return sends, Shift-Return (or Option-Return) inserts a newline, and the view grows
 /// with its text. An NSTextView, because SwiftUI's TextEditor can't reliably tell the two apart.
 struct ComposerTextView: NSViewRepresentable {
+    /// Posted (with the window as its object) to start dictation in that window's composer.
+    nonisolated static let dictate = Notification.Name("kurtkode.composer.dictate")
+
     @Binding var text: String
     var placeholder: String
     var onSubmit: () -> Void
@@ -91,8 +94,24 @@ struct ComposerTextView: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ComposerTextView
         weak var textView: SubmittingTextView?
+        private var dictation: NSObjectProtocol?
 
-        init(_ parent: ComposerTextView) { self.parent = parent }
+        init(_ parent: ComposerTextView) {
+            self.parent = parent
+            super.init()
+            // The microphone button (U18): macOS's own dictation, into the composer of the window it was pressed in.
+            dictation = NotificationCenter.default.addObserver(forName: ComposerTextView.dictate, object: nil, queue: .main) { [weak self] note in
+                let target = (note.object as? NSWindow).map(ObjectIdentifier.init)
+                MainActor.assumeIsolated {
+                    guard let tv = self?.textView, let window = tv.window,
+                          target.map({ $0 == ObjectIdentifier(window) }) ?? window.isKeyWindow else { return }
+                    window.makeFirstResponder(tv)
+                    NSApp.sendAction(Selector(("startDictation:")), to: nil, from: tv)
+                }
+            }
+        }
+
+        deinit { if let dictation { NotificationCenter.default.removeObserver(dictation) } }
 
         func textDidChange(_ notification: Notification) {
             guard let tv = notification.object as? NSTextView else { return }

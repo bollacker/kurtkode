@@ -57,6 +57,56 @@ public enum PlanDecision: Sendable, Hashable {
     }
 }
 
+/// A comment on one line of a plan (USABILITY_PLAN.md U12), as the diff view has for code.
+public struct PlanComment: Sendable, Hashable, Identifiable {
+    public var id = UUID()
+    /// 1-based, in the plan as presented.
+    public var line: Int
+    public var quote: String
+    public var text: String
+
+    public init(line: Int, quote: String, text: String) {
+        self.line = line
+        self.quote = quote
+        self.text = text
+    }
+
+    /// The plan's lines as the comments number them.
+    public static func lines(_ plan: String) -> [String] { plan.components(separatedBy: "\n") }
+
+    /// From typed lines (the CLI): "N: text" (or "N. text", "N) text") is a comment on line N of `plan`; anything else
+    /// is part of the overall note.
+    public static func parse(_ typed: [String], plan: String) -> (comments: [PlanComment], note: String) {
+        let planLines = lines(plan)
+        var comments: [PlanComment] = [], note: [String] = []
+        for t in typed.map({ $0.trimmingCharacters(in: .whitespaces) }) where !t.isEmpty {
+            let digits = t.prefix { $0.isNumber }
+            let rest = t.dropFirst(digits.count)
+            if let n = Int(digits), planLines.indices.contains(n - 1), let mark = rest.first, ":.)".contains(mark) {
+                let text = rest.dropFirst().trimmingCharacters(in: .whitespaces)
+                if !text.isEmpty { comments.append(PlanComment(line: n, quote: planLines[n - 1], text: text)); continue }
+            }
+            note.append(t)
+        }
+        return (comments, note.joined(separator: "\n"))
+    }
+}
+
+extension PlanDecision {
+    /// A revision from line comments and an overall note, as one message: each comment under the line it's about.
+    public static func revise(comments: [PlanComment], note: String) -> PlanDecision {
+        var parts: [String] = []
+        if !comments.isEmpty {
+            parts.append("Comments on lines of the plan:\n\n" + comments.sorted { $0.line < $1.line }.map { c in
+                "Line \(c.line): \"\(c.quote.trimmingCharacters(in: .whitespaces))\"\n→ \(c.text)"
+            }.joined(separator: "\n\n"))
+        }
+        let n = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !n.isEmpty { parts.append(comments.isEmpty ? n : "Overall: " + n) }
+        return .revise(parts.joined(separator: "\n\n"))
+    }
+}
+
 /// Plan mode's way out (B1): the model presents its plan; the user approves it (the mode switches and the run carries
 /// on with the plan), asks for changes, or rejects it. Offered in Plan mode when someone can answer.
 public struct PresentPlanTool: Tool {
@@ -98,9 +148,13 @@ public struct PresentPlanTool: Tool {
         let saved = file.map { " The plan is saved in \($0.path)." } ?? ""
         switch decision {
         case .approve(let mode):
+            // U12: the approved plan goes into the project too, where the user can open and edit it while it's carried out.
+            let inProject = Self.saveInProject(proposal.plan, root: context.workspace.root)
+            let editable = inProject.map { " The approved plan is also in the project at \($0); the user may edit it: if it "
+                + "changes, follow the file." } ?? ""
             var out = ToolOutput(text: "The user approved the plan. You are now in \(mode.displayName) mode"
                 + (mode == .fullAuto ? " (actions run without asking)" : " (edits are allowed without asking; commands are asked about)")
-                + ". Carry out the plan now, step by step, and check the work as it says." + saved)
+                + ". Carry out the plan now, step by step, and check the work as it says." + (inProject == nil ? saved : editable))
             out.newMode = mode
             return out
         case .revise(let feedback):
@@ -113,6 +167,25 @@ public struct PresentPlanTool: Tool {
             return out
         }
     }
+
+    /// Writes an approved plan to `.kurtkode/plans/<date>-<title>.md` in the project; returns its path there, or nil
+    /// when it can't be written (a read-only folder, say: the session's copy is still there).
+    static func saveInProject(_ plan: String, root: URL, date: Date = Date()) -> String? {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd-HHmm"
+        let title = plan.split(separator: "\n").first.map { String($0) } ?? "plan"
+        var slug = String(title.lowercased().map { $0.isLetter || $0.isNumber ? $0 : "-" })
+        while slug.contains("--") { slug = slug.replacingOccurrences(of: "--", with: "-") }
+        slug = String(slug.trimmingCharacters(in: CharacterSet(charactersIn: "-")).prefix(40)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let relative = ".kurtkode/plans/\(f.string(from: date))" + (slug.isEmpty ? "" : "-" + slug) + ".md"
+        let url = root.appending(path: relative)
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data((plan + "\n").utf8).write(to: url)
+            return relative
+        } catch { return nil }
+    }
 }
 
 extension PermissionPolicy {
@@ -123,7 +196,12 @@ extension PermissionPolicy {
         let commands = ShellSplit.commands(line)
         guard !commands.isEmpty else { return false }
         return commands.allSatisfy { words in
-            ShellSplit.opaqueReason(words) == nil && !writesFile(words) && readOnlyCommand(words.filter { !isRedirection($0) })
+            // Safe variable assignments in front (`LANG=C grep …`, `export PATH=…`) don't change what's run (`SafeEnv`).
+            guard ShellSplit.opaqueReason(words) == nil, !writesFile(words) else { return false }
+            let plain = words.filter { !isRedirection($0) }
+            if SafeEnv.isSafeExport(plain) { return true }
+            guard let command = SafeEnv.strip(plain) else { return false }
+            return readOnlyCommand(command)
         }
     }
 

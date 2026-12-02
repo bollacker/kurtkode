@@ -7,6 +7,14 @@ server-to-client requests). `change` adds a tool and sends `notifications/tools/
 import json, sys, time
 
 pong = {"got": False}
+# A 2×2 PNG.
+PNG = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4zwAE/xkgFAAb8gP91pbyKwAAAABJRU5ErkJggg=="
+PROMPTS = [
+    {"name": "review", "description": "Review some code", "arguments": [
+        {"name": "code", "description": "The code to review", "required": True},
+        {"name": "focus", "description": "What to look at"}]},
+    {"name": "chart", "description": "Discuss a chart"},
+]
 extra = {"on": False}
 PAGE1 = [
     {"name": "echo", "description": "Echo the text back", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
@@ -41,10 +49,28 @@ for line in sys.stdin:
         continue
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": msg["params"]["protocolVersion"],
-              "capabilities": {"tools": {"listChanged": True}, "resources": {}}, "serverInfo": {"name": "mock", "version": "1.0"},
+              "capabilities": {"tools": {"listChanged": True}, "resources": {}, "prompts": {"listChanged": True}}, "serverInfo": {"name": "mock", "version": "1.0"},
               "instructions": "Prefer echo for simple checks."}})
     elif method == "notifications/initialized":
         send({"jsonrpc": "2.0", "id": "srv-ping", "method": "ping"})
+    elif method == "prompts/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"prompts": PROMPTS}})
+    elif method == "prompts/get":
+        name, args = msg["params"]["name"], msg["params"].get("arguments") or {}
+        if name == "review":
+            if "code" not in args:
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "code is required"}})
+                continue
+            text = "Please review this code: " + args["code"] + ("\nFocus on: " + args["focus"] if args.get("focus") else "")
+            send({"jsonrpc": "2.0", "id": mid, "result": {"messages": [{"role": "user", "content": {"type": "text", "text": text}}]}})
+        elif name == "chart":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"messages": [
+                {"role": "user", "content": {"type": "text", "text": "What does this chart show?"}},
+                {"role": "user", "content": {"type": "image", "data": PNG, "mimeType": "image/png"}},
+                {"role": "assistant", "content": {"type": "text", "text": "It shows sales by month."}},
+                {"role": "user", "content": {"type": "text", "text": "Now say what's odd about it."}}]}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "unknown prompt " + name}})
     elif method == "resources/list":
         send({"jsonrpc": "2.0", "id": mid, "result": {"resources": [{"uri": "mock://notes", "name": "Notes", "description": "Team notes", "mimeType": "text/plain"}]}})
     elif method == "resources/read":
@@ -66,7 +92,7 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": mid, "result": text("something went wrong", error=True)})
         elif name == "picture":
             send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "a chart:"},
-                  {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}]}})
+                  {"type": "image", "data": PNG, "mimeType": "image/png"}]}})
         elif name == "slow":
             time.sleep(5)
             send({"jsonrpc": "2.0", "id": mid, "result": text("done")})

@@ -63,7 +63,7 @@ private func text(_ d: URL, _ name: String) -> String { (try? String(contentsOf:
 
     @Test func notificationFiresWhenTheAgentWaits() async throws {
         let d = try folder()
-        _ = await run([SSE.toolCall("c", "bash", #"{"command":"echo hi"}"#), SSE.content("Done.")],
+        _ = await run([SSE.toolCall("c", "bash", #"{"command":"touch hi"}"#), SSE.content("Done.")],     // not read-only (U0)
                       hooks(.notification, "cat > note.json", cwd: d), in: d, mode: .ask)
         for _ in 0..<50 where text(d, "note.json").isEmpty { try await Task.sleep(for: .milliseconds(50)) }
         #expect(text(d, "note.json").contains("needs your approval"))

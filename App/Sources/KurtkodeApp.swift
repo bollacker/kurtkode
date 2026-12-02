@@ -51,6 +51,8 @@ extension FocusedValues {
     @Entry var findInChat: (@MainActor () -> Void)?
     /// Puts the cursor in the focused window's chat search.
     @Entry var searchChats: (@MainActor () -> Void)?
+    /// Copies the focused window's chat as Markdown.
+    @Entry var copyConversation: (@MainActor () -> Void)?
 }
 
 struct AppCommands: Commands {
@@ -59,6 +61,7 @@ struct AppCommands: Commands {
     @FocusedValue(\.stopGenerating) private var stopGenerating
     @FocusedValue(\.findInChat) private var findInChat
     @FocusedValue(\.searchChats) private var searchChats
+    @FocusedValue(\.copyConversation) private var copyConversation
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
@@ -86,6 +89,10 @@ struct AppCommands: Commands {
             Button("Search All Chats") { searchChats?() }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
                 .disabled(searchChats == nil)
+            Divider()
+            Button("Copy Conversation") { copyConversation?() }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .disabled(copyConversation == nil)
         }
     }
 }

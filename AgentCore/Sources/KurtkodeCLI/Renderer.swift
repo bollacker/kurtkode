@@ -19,6 +19,8 @@ public final class Renderer: @unchecked Sendable {
     let rich: Bool
     let live: ((String) -> Void)?
     private var markdown: MarkdownLines
+    /// The terminal's width when it's one: replies and error lines wrap to it at word breaks (nil: not wrapped).
+    let columns: () -> Int?
     private var replyLine = ""
     private let lock = NSLock()
     private var printed = 0          // characters of the current turn's content already written
@@ -37,11 +39,23 @@ public final class Renderer: @unchecked Sendable {
     private var lastError: String?
     /// What the run threw, when it ended that way (no `.finished` event comes then).
     private var thrown: String?
+    /// -p's waiting line on a terminal (`startWaitingLine`): what the run is doing, since when, and whether the line
+    /// is on the screen now (every other line to stderr erases it first).
+    private var phase = "waiting for the model"
+    private var phaseStarted = Date()
+    private var waitingShown = false
+    private var ticker: Task<Void, Never>?
+    /// Writes the waiting line as given: it needs the carriage return and erase sequence that `err`'s safety check
+    /// takes out (its text is made plain first).
+    let raw: (String) -> Void
 
     public init(style: Style, showThinking: Bool = false, rich: Bool = false, live: ((String) -> Void)? = nil,
                 out: @escaping (String) -> Void = Renderer.write(to: .standardOutput),
-                err: @escaping (String) -> Void = Renderer.write(to: .standardError)) {
+                err: @escaping (String) -> Void = Renderer.write(to: .standardError),
+                columns: @escaping () -> Int? = Renderer.terminalColumns,
+                raw: @escaping (String) -> Void = { _ = try? FileHandle.standardError.write(contentsOf: Data($0.utf8)) }) {
         self.style = style
+        self.raw = raw
         self.showThinking = showThinking
         let noColor = ProcessInfo.processInfo.environment["NO_COLOR"] != nil
         color = !noColor && isatty(STDOUT_FILENO) == 1
@@ -51,6 +65,14 @@ public final class Renderer: @unchecked Sendable {
         self.rich = rich
         self.live = live
         markdown = MarkdownLines(style: TerminalStyle(on: color))
+        self.columns = columns
+    }
+
+    /// Standard output's width, when it's a terminal.
+    public static func terminalColumns() -> Int? {
+        var size = winsize()
+        guard isatty(STDOUT_FILENO) == 1, ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0, size.ws_col > 0 else { return nil }
+        return Int(size.ws_col)
     }
 
     /// What's written to a terminal is checked; to a file or a pipe it stays as it is. When the reader has gone
@@ -81,14 +103,18 @@ public final class Renderer: @unchecked Sendable {
         replyLine += content.dropFirst(printed)
         printed = content.count
         while let newline = replyLine.firstIndex(of: "\n") {
-            out(markdown.render(TerminalText.plain(String(replyLine[..<newline]))) + "\n")
+            markdown.width = interactive ? columns() : nil
+            for row in markdown.lines(TerminalText.plain(String(replyLine[..<newline]))) { out(row + "\n") }
             replyLine = String(replyLine[replyLine.index(after: newline)...])
         }
         live?(replyLine)
     }
 
     private func finishReply() {
-        if !replyLine.isEmpty { out(markdown.render(TerminalText.plain(replyLine)) + "\n") }
+        markdown.width = interactive ? columns() : nil
+        var rows = replyLine.isEmpty ? [] : markdown.lines(TerminalText.plain(replyLine))
+        rows += markdown.finish()
+        for row in rows { out(row + "\n") }
         replyLine = ""
         live?("")
         markdown.reset()
@@ -115,13 +141,82 @@ public final class Renderer: @unchecked Sendable {
     /// Where progress (narration, tool lines) goes: stdout when interactive; stderr for -p text if it's a
     /// terminal; nowhere for JSON (it would corrupt the output) unless stderr is a terminal.
     private func progress(_ s: String) {
-        if interactive { out(s) } else if isatty(STDERR_FILENO) == 1 { err(s) }
+        if interactive { out(s) } else if isatty(STDERR_FILENO) == 1 { eraseWaitingLine(); err(s) }
     }
 
     /// Why a run failed: like progress, but -p writes it to stderr even when that isn't a terminal (a script must
     /// be able to see why it got exit 1).
     private func problem(_ s: String) {
-        if interactive { out(s) } else { err(s) }
+        if interactive { out(wrapped(s)) } else { eraseWaitingLine(); err(s) }
+    }
+
+    // MARK: -p's waiting line
+
+    /// Whether a -p run shows a waiting line: text output, stderr a terminal that can redraw a line.
+    var showsWaitingLine: Bool {
+        guard case .print(.text) = style, !showThinking else { return false }      // thinking streams on stderr itself
+        return isatty(STDERR_FILENO) == 1 && ProcessInfo.processInfo.environment["TERM"] != "dumb"
+    }
+
+    /// For -p on a terminal: after `after` seconds without a new line, a line on stderr says what the run is waiting
+    /// for and for how long ("… waiting for the model (12 s)"), redrawn each second and erased before anything else
+    /// is written. Without it a slow reply looks like a hang: -p prints the answer only when it's complete.
+    public func startWaitingLine(after: TimeInterval = 2) {
+        guard showsWaitingLine else { return }
+        let task = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled else { return }
+                self.lock.withLock {
+                    let seconds = Date().timeIntervalSince(self.phaseStarted)
+                    guard seconds >= after else { return }
+                    // One row, never wrapped: a wrapped line couldn't be erased with one carriage return.
+                    let what = TerminalText.plain(self.phase).replacingOccurrences(of: "\n", with: " ")
+                    var line = "  … \(what) (\(Int(seconds)) s)"
+                    if let width = self.errColumns(), line.count > width - 2 { line = String(line.prefix(max(10, width - 3))) + "…" }
+                    self.raw("\r\u{1B}[2K" + self.dim(line, self.errColor))
+                    self.waitingShown = true
+                }
+            }
+        }
+        lock.withLock { ticker = task; phaseStarted = Date() }
+    }
+
+    /// Stops the waiting line and erases it.
+    public func stopWaitingLine() {
+        lock.withLock {
+            ticker?.cancel()
+            ticker = nil
+            eraseWaitingLine()
+        }
+    }
+
+    /// (Under the lock.)
+    private func eraseWaitingLine() {
+        guard waitingShown else { return }
+        raw("\r\u{1B}[2K")
+        waitingShown = false
+    }
+
+    /// (Under the lock.) A new thing to wait for; the clock starts again when it's new, or when a line was written.
+    private func waitFor(_ what: String) {
+        if what != phase { phase = what }
+        phaseStarted = Date()
+    }
+
+    private func errColumns() -> Int? {
+        var size = winsize()
+        guard ioctl(STDERR_FILENO, TIOCGWINSZ, &size) == 0, size.ws_col > 0 else { return nil }
+        return Int(size.ws_col)
+    }
+
+    /// Each line of `s` wrapped to the terminal, its later rows indented two more than its first.
+    func wrapped(_ s: String) -> String {
+        guard let width = columns() else { return s }
+        return s.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
+            let indent = String(line.prefix { $0 == " " })
+            return TerminalText.wrap(String(line), width: width, continuation: indent + "  ").joined(separator: "\n")
+        }.joined(separator: "\n")
     }
 
     func dim(_ s: String, _ on: Bool) -> String { on ? "\u{1B}[2m\(s)\u{1B}[0m" : s }
@@ -138,6 +233,11 @@ public final class Renderer: @unchecked Sendable {
         let c = progressColor
         switch event {
         case .streaming(let snap):
+            if !interactive {
+                let now = snap.content.isEmpty ? (snap.reasoning.isEmpty ? "waiting for the model" : "the model is thinking")
+                                               : "the model is writing"
+                if now != phase { waitFor(now) }
+            }
             if showThinking, snap.reasoning.count > thought {
                 progress(dim(String(snap.reasoning.dropFirst(thought)), c))
                 thought = snap.reasoning.count
@@ -164,6 +264,10 @@ public final class Renderer: @unchecked Sendable {
                 toolCalls += 1
                 progress(cyan("  → " + Self.summary(call) + "\n", c))
             }
+            if !interactive {
+                waitFor(m.toolCalls.count == 1 ? Self.summary(m.toolCalls[0])
+                        : m.toolCalls.isEmpty ? "waiting for the model" : "running \(m.toolCalls.count) tools")
+            }
             if let u = m.meta?.usage {
                 promptTokens += u.promptTokens
                 completionTokens += u.completionTokens
@@ -179,11 +283,26 @@ public final class Renderer: @unchecked Sendable {
         case .toolProgress(_, let text):
             if interactive, !rich { out(dim(text, color)) }
         case .toolFinished(let m):
+            if !interactive { waitFor("waiting for the model") }
             // A call a PreToolUse hook blocked was already reported by the hook's notice line.
             let hookBlocked = m.toolResult?.approval.map { $0.decider == .hook && !$0.allowed } ?? false
             if let info = m.toolResult, info.isError, !hookBlocked {
                 let first = m.content.split(separator: "\n").first.map(String.init) ?? m.content
                 progress(red("    ✗ " + String(first.prefix(200)) + "\n", c))
+            }
+            for check in m.toolResult?.checks ?? [] {
+                if check.failed {
+                    let how = check.timedOut == true ? "timed out" : "failed (exit \(check.exitCode.map(String.init) ?? "?"))"
+                    progress(red("    ✗ check \(how): " + String(check.command.prefix(160)) + "\n", c))
+                    if let first = check.output?.split(separator: "\n").first {
+                        progress(dim("      " + String(first.prefix(200)) + "\n", c))
+                    }
+                    if check.stopped == true {
+                        progress(dim("      (failed \(EditChecks.maxFailures) times in a row: not run again in this run)\n", c))
+                    }
+                } else {
+                    progress(dim("    ✓ check: " + String(check.command.prefix(160)) + "\n", c))
+                }
             }
             if rich { showResult(m, c) }
         case .hookNotice(let text):
@@ -251,6 +370,7 @@ public final class Renderer: @unchecked Sendable {
 
     /// Call at the end of a -p run: prints the answer (text) or the result object (json, stream-json).
     public func finish(session: UUID, model: String) {
+        stopWaitingLine()
         let (text, calls, pt, ct, cost, stop, error) = lock.withLock {
             (finalText, toolCalls, promptTokens, completionTokens, self.cost, self.stop, thrown ?? lastError)
         }

@@ -239,6 +239,85 @@ private final class Asked: @unchecked Sendable {
         #expect(r.asked.count == 1 && r.asked.first?.suggestedRule == .domain("docs.example"))
     }
 
+    @Test func askModeAlsoOffersAnyWebsite() async {
+        let r = await decide(mode: .ask, sandbox: nil)
+        #expect(r.asked.first?.broaderRule == .anyWebsite)
+        #expect(AllowRule.anyWebsite.displayName == "fetching from any website")
+    }
+
+    @Test func theSiteOfferedDropsWww() {
+        #expect(PermissionPolicy.site("www.sweetwater.com") == "sweetwater.com")
+        #expect(PermissionPolicy.site("docs.example") == "docs.example")
+        #expect(PermissionPolicy.site("www.com") == "www.com")
+        let args = ToolArguments(["url": .string("https://www.sweetwater.com/item")])
+        #expect(PermissionPolicy.suggestedRule(tool(), args) == .domain("sweetwater.com"))
+        // The whole site: a sibling host is covered, another site isn't.
+        let policy = PermissionPolicy(mode: .ask, rules: [.domain("sweetwater.com")])
+        #expect(policy.isAllowedWithoutAsking(tool(), ToolArguments(["url": .string("https://help.sweetwater.com/a")])))
+        #expect(!policy.isAllowedWithoutAsking(tool(), ToolArguments(["url": .string("https://notsweetwater.com/a")])))
+    }
+
+    @Test func anyWebsiteDoesntAskInAskMode() async {
+        let r = await decide(mode: .ask, sandbox: nil, session: [.anyWebsite])
+        #expect(r.asked.isEmpty && r.result.contains("the page"))
+    }
+
+    /// A research run allows web_fetch as a tool; with the sandbox's network off it used to ask about every site anyway.
+    @Test func anyWebsiteCoversTheSandboxNetworkCheck() async {
+        let r = await decide(mode: .fullAuto, sandbox: SandboxPolicy(allowNetwork: false), session: [.anyWebsite])
+        #expect(r.asked.isEmpty && r.result.contains("the page"))
+    }
+
+    @Test func anyWebsiteAnsweredOnceCoversTheNextSite() async {
+        var config = AgentConfig(tools: [tool()])
+        config.policy = PermissionPolicy(mode: .ask)
+        let box = Asked()
+        config.approve = { r in box.lock.withLock { box.requests.append(r) }; return r.broaderRule.map { .allowAlways($0) } ?? .allow }
+        WebStub.set("https://one.example/a", .init(body: Data("<p>one</p>".utf8)))
+        WebStub.set("https://two.example/b", .init(body: Data("<p>two</p>".utf8)))
+        let (client, _) = MockServer.client(.init(chunks: [], turns: [
+            SSE.toolCall("a", "web_fetch", #"{"url":"https://one.example/a"}"#),
+            SSE.toolCall("b", "web_fetch", #"{"url":"https://two.example/b"}"#),
+            SSE.content("done")]))
+        await AgentLoop.run(client: client, model: "m", systemPrompt: "S", history: [.user("go")], config: config,
+                            workspace: Workspace(root: FileManager.default.temporaryDirectory)) { _ in }
+        #expect(box.lock.withLock { box.requests }.map { $0.call.id } == ["a"])
+    }
+
+    /// Two subagents started together (a research run's searchers): "any website" answered on one's card covers the
+    /// other's fetch, though it started before the answer.
+    @Test func siblingSubagentsShareAnAnswer() async throws {
+        WebStub.set("https://one.example/a", .init(body: Data("<p>one</p>".utf8)))
+        WebStub.set("https://two.example/b", .init(body: Data("<p>two</p>".utf8)))
+        func task(_ id: String, _ agent: String) -> (String, String, String) {
+            (id, "task", #"{"description":"look","prompt":"look","agent":"\#(agent)"}"#)
+        }
+        let (main, _) = MockServer.client(.init(turns: [SSE.toolCalls([task("t1", "first"), task("t2", "second")]), SSE.content("done")]))
+        let (a, _) = MockServer.client(.init(turns: [SSE.toolCall("a", "web_fetch", #"{"url":"https://one.example/a"}"#), SSE.content("A")]))
+        // The second is slow, so the two fetches don't reach their cards at the same moment.
+        let (b, _) = MockServer.client(.init(delay: 0.25, turns: [SSE.toolCall("b", "web_fetch", #"{"url":"https://two.example/b"}"#), SSE.content("B")]))
+        var config = AgentConfig(tools: [tool()], policy: PermissionPolicy(mode: .ask))
+        let fetcher = { (name: String) in AgentDefinition(name: name, description: "fetches", instructions: "fetch", tools: ["web_fetch"]) }
+        var setup = SubagentSetup(agents: [fetcher("first"), fetcher("second")],
+                                  resolveModel: { agent, _ in SubagentModel(client: agent.name == "first" ? a : b, model: agent.name) })
+        setup.slots = { (_: UUID?, _: String) in 4 }
+        config.subagents = setup
+        let box = Asked()
+        config.approve = { r in box.lock.withLock { box.requests.append(r) }; return r.broaderRule.map { .allowAlways($0) } ?? .allow }
+        await AgentLoop.run(client: main, model: "m", systemPrompt: nil, history: [.user("go")], config: config,
+                            workspace: Workspace(root: FileManager.default.temporaryDirectory)) { _ in }
+        // One card, whichever subagent got to its fetch first: both had their rules from before the answer.
+        let asked = box.lock.withLock { box.requests }
+        #expect(asked.count == 1)
+    }
+
+    @Test func otherToolsHaveNoWiderRule() {
+        #expect(PermissionPolicy.broaderRule(BashTool(), ToolArguments(["command": .string("ls")])) == nil)
+        let r = ApprovalRequest(call: ToolCall(id: "x", name: "web_fetch", arguments: "{}"), summary: "", risk: .execute,
+                                preview: nil, suggestedRule: .anyWebsite, broaderRule: .anyWebsite)
+        #expect(r.broaderRule == nil)        // not offered twice
+    }
+
     @Test func aRememberedDomainDoesntAskAgain() async {
         let r = await decide(mode: .fullAuto, sandbox: SandboxPolicy(allowNetwork: false), session: [.domain("example")])
         #expect(r.asked.isEmpty && r.result.contains("the page"))

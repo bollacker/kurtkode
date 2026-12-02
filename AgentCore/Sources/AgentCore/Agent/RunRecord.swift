@@ -76,6 +76,8 @@ public struct RunSignals: Codable, Sendable, Hashable {
     /// The request asked for a change to the files (`Escalation.asksForChange`) and the run's last reply didn't end on
     /// a question to the user; nil in older records.
     public var changeAsked: Bool?
+    /// Checks after edits (`EditChecks`) whose last run in this run failed; nil when none did.
+    public var failedEditChecks: [String]?
 
     public init(lastCheck: SessionFacts.Check? = nil, filesNotNamed: [String] = [], unfinishedTodos: [String] = []) {
         self.lastCheck = lastCheck
@@ -96,7 +98,22 @@ public struct RunSignals: Codable, Sendable, Hashable {
                            unfinishedTodos: facts.todos.filter { $0.status != "completed" }.map(\.content))
         let last = messages.last { $0.role == .assistant && !$0.content.isEmpty }?.content.trimmingCharacters(in: .whitespacesAndNewlines)
         s.changeAsked = Escalation.asksForChange(request, card: card) && last?.hasSuffix("?") != true
+        let failing = failingEditChecks(messages)
+        s.failedEditChecks = failing.isEmpty ? nil : failing
         return s
+    }
+
+    /// The checks after edits whose last result in `messages` is a failure, in the order they first ran.
+    public static func failingEditChecks(_ messages: [ChatMessage]) -> [String] {
+        var last: [String: Bool] = [:]
+        var order: [String] = []
+        for m in messages {
+            for c in m.toolResult?.checks ?? [] {
+                if last[c.command] == nil { order.append(c.command) }
+                last[c.command] = c.failed
+            }
+        }
+        return order.filter { last[$0] == true }
     }
 
     public var lastCheckFailed: Bool { lastCheck?.failed ?? false }
@@ -134,6 +151,9 @@ public struct RunSetup: Codable, Sendable, Hashable {
     public var fallbackModel: String?
     /// The reasoning setting sent: a profile's ("none" or an effort level), or the eval's `reasoning` object as JSON.
     public var reasoning: String?
+    /// The worker model and the routing policy that sent it steps (`AgentConfig.worker`); nil without one.
+    public var workerModel: String? = nil
+    public var routing: String? = nil
 }
 
 public struct RunTask: Codable, Sendable, Hashable {
@@ -208,6 +228,9 @@ public struct RunOutcome: Codable, Sendable, Hashable {
     /// The last reply's size (a subagent's report, before the note the parent adds).
     public var finalReplyBytes: Int
     public var finalReplyEstimatedTokens: Int
+    /// Steps the worker model took, and times the run came back to the main model over trouble; nil without a worker.
+    public var workerSteps: Int? = nil
+    public var escalations: Int? = nil
 }
 
 public struct ChildRun: Codable, Sendable, Hashable {
@@ -380,11 +403,15 @@ final class RunTracker: @unchecked Sendable {
         var facts = SessionFacts()
         facts.absorb(replies + results)
         let final = replies.last(where: { $0.toolCalls.isEmpty })?.content.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let outcome = RunOutcome(stop: "\(stop)", steps: replies.count, toolCalls: calls,
+        var outcome = RunOutcome(stop: "\(stop)", steps: replies.count, toolCalls: calls,
                                  toolErrors: results.filter { $0.toolResult?.isError == true }.count,
                                  denied: results.filter { $0.toolResult?.denied == true }.count,
                                  filesChanged: facts.filesChanged.keys.sorted(), compactions: compactions,
                                  finalReplyBytes: final.utf8.count, finalReplyEstimatedTokens: (final.utf8.count + 3) / 4)
+        if let worker = config.worker, config.routing != .off {
+            outcome.workerSteps = replies.filter { $0.meta?.requestedModel == worker.model }.count
+            outcome.escalations = replies.filter { ($0.meta?.notes ?? []).contains { $0.hasPrefix("Back on the main model") } }.count
+        }
 
         let taskText = history.last(where: { $0.role == .user && $0.contextNote != true })?.content
             ?? history.last(where: { $0.role == .user })?.content ?? ""
@@ -400,7 +427,9 @@ final class RunTracker: @unchecked Sendable {
                                  let enc = JSONEncoder()
                                  enc.outputFormatting = .sortedKeys        // the same setting, the same text
                                  return (try? enc.encode(r)).map { String(decoding: $0, as: UTF8.self) }
-                             } ?? config.reasoningEffort)
+                             } ?? config.reasoningEffort,
+                             workerModel: config.routing == .off ? nil : config.worker?.model,
+                             routing: config.worker == nil || config.routing == .off ? nil : config.routing.rawValue)
         let definition = scope.definitionHash ?? Self.hash("main\u{0}\(scope.promptStyle ?? "")\u{0}" + tools.joined(separator: ","))
         let local = client.api == .openai && !client.isThirdParty
         return AgentRunRecord(id: scope.run ?? UUID(), userMessage: scope.userMessage, parentRun: scope.parentRun,

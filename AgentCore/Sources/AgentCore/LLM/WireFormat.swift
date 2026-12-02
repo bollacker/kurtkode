@@ -386,6 +386,8 @@ enum NativeWire {
         switch api {
         case .openai:
             return false
+        case .responses:
+            return ResponsesWire.assistantItems(m, model: model, plan: true).contains { ResponsesWire.kind($0) == "reasoning" }
         case .anthropic:
             return AnthropicWire.assistantBlocks(m, model: model).contains {
                 let t = AnthropicWire.type($0)

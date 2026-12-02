@@ -305,6 +305,34 @@ import Testing
         #expect(clash.passed && clash.notes.contains { $0.contains("pkg/mine_test.go declares") }, "\(clash.notes)")
         #expect(fm.fileExists(atPath: dir.appending(path: "pkg/mine_test.go").path))
         #expect(!fm.fileExists(atPath: dir.appending(path: "pkg/triple_test.go").path))
+        // The same test added to an existing file (cel03 in real5): that file as it was for the run again, then the
+        // run's version back.
+        try fm.removeItem(at: dir.appending(path: "pkg/mine_test.go"))
+        let added = "strict\nfunc TestTriple(t *testing.T) {}\n"
+        try write(added, "pkg/calc_test.go", in: dir)
+        let inEdited = TaskBank.gold(task, dir: dir, report: "done", record: RunRecord())
+        #expect(inEdited.passed && inEdited.notes.contains { $0.contains("the tests the run added to pkg/calc_test.go declare a name") }, "\(inEdited.notes)")
+        #expect(TaskBank.read(dir, "pkg/calc_test.go") == added)
+        // Wrong code fails, clash or not: the suite fails before the clash, so nothing is put back as it was.
+        try write("wrong\n", "pkg/calc.go", in: dir)
+        let wrongCode = TaskBank.gold(task, dir: dir, report: "done", record: RunRecord())
+        #expect(!wrongCode.passed && !wrongCode.notes.contains { $0.contains("as it was") }, "\(wrongCode.notes)")
+        #expect(TaskBank.read(dir, "pkg/calc_test.go") == added)
+    }
+
+    @Test func aNameTheFixtureAlreadyDeclaredIsntTheRunsClash() throws {
+        let root = try TaskBankRealTests.fixtures()
+        defer { try? fm.removeItem(at: root) }
+        try pack(["pkg/calc_test.go": "func TestTriple(t *testing.T) {}\n", "pkg/other_test.go": "func TestOther(t *testing.T) {}\n"],
+                 as: "g2.tgz", into: root)
+        try pack(["pkg/triple_test.go": "func TestTriple(t *testing.T) {}\n"], as: "g2-hidden.tgz", into: root)
+        let dir = try runDir(root)
+        try Fixtures.untar(root.appending(path: "g2.tgz"), into: dir)
+        try Fixtures.commitAll(dir)
+        try write("func TestTriple(t *testing.T) {}\nfunc TestMore(t *testing.T) {}\n", "pkg/calc_test.go", in: dir)
+        try write("func TestOther(t *testing.T) {}\nfunc TestTriple(t *testing.T) {}\n", "pkg/other_test.go", in: dir)
+        let hidden = root.appending(path: "g2-hidden.tgz")
+        #expect(TaskBank.clashingEditedTests(dir, ":(glob)**/*_test.go", hidden) == ["pkg/other_test.go"])
     }
 
     @Test func writeTestsNeedsNewTestsThatCatchTheBug() throws {

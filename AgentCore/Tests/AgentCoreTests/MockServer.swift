@@ -34,6 +34,11 @@ final class MockServer: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) private static var lastBodies: [String: Data] = [:]
     nonisolated(unsafe) private static var allBodies: [String: [Data]] = [:]
     nonisolated(unsafe) private static var gets: [String: [URL]] = [:]
+    nonisolated(unsafe) private static var lastRequests: [String: URLRequest] = [:]
+
+    /// The last request's headers and URL on a route.
+    static func lastHeaders(_ host: String) -> [String: String]? { lock.withLock { lastRequests[host]?.allHTTPHeaderFields } }
+    static func lastURL(_ host: String) -> URL? { lock.withLock { lastRequests[host]?.url } }
 
     /// The GET requests a route answered from `gets`.
     static func getRequests(_ host: String) -> [URL] { lock.withLock { gets[host] ?? [] } }
@@ -79,6 +84,7 @@ final class MockServer: URLProtocol, @unchecked Sendable {
 
     override func startLoading() {
         let host = request.url?.host() ?? ""
+        Self.lock.withLock { Self.lastRequests[host] = request }
         guard var route = Self.lock.withLock({ Self.routes[host] }) else {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
             return

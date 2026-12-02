@@ -269,7 +269,7 @@ enum GrepEngine {
         do { exited = try p.startWithExitSignal() } catch { return nil }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
-                DispatchQueue.global(qos: .userInitiated).async {
+                OwnThread.run {
                     let stderr = PipeDrain(err.fileHandleForReading)
                     var parser = JSONParser(multiline: multiline, keep: keep)
                     var pending = Data(), bytes = 0, stopped = false

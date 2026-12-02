@@ -47,7 +47,7 @@ private func eventually(_ condition: () async -> Bool) async -> Bool {
         #expect(try await client.callTool("add", arguments: ["a": 2, "b": 3]).text == "5")
         #expect(try await client.callTool("fail", arguments: [:]).isError)
         let picture = try await client.callTool("picture", arguments: [:])
-        #expect(picture.text.contains("a chart:") && picture.text.contains("[image (image/png) returned"))
+        #expect(picture.text == "a chart:" && picture.images.map(\.mimeType) == ["image/png"] && ImageStore.isImage(picture.images.first?.data ?? Data()))
         #expect(try await client.callTool("pinged", arguments: [:]).text == "yes")          // we answered its ping
         await #expect(throws: MCPError.self) { try await client.callTool("nope", arguments: [:]) }
     }

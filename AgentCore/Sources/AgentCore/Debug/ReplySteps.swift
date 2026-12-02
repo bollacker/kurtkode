@@ -99,6 +99,31 @@ public enum ReplySteps {
                     }
                 }
                 return (out, true)
+            case .responses:
+                var call = 0
+                for case .object(let item) in blocks {
+                    switch NativeWire.string(item["type"]) {
+                    case "reasoning":
+                        let summary: [String] = { if case .array(let s)? = item["summary"] {
+                            return s.compactMap { if case .object(let p) = $0 { NativeWire.string(p["text"]) } else { nil } } } else { return [] } }()
+                        if summary.isEmpty { add(.hiddenThinking(bytes: NativeWire.string(item["encrypted_content"])?.utf8.count ?? 0)) }
+                        else { add(.thinking(summary.joined(separator: "\n\n"))) }
+                    case "message":
+                        if case .array(let parts)? = item["content"] {
+                            for case .object(let p) in parts { if let t = NativeWire.string(p["text"]), !t.isEmpty { add(.text(t)) } }
+                        }
+                    case "function_call":
+                        let stored = call < m.toolCalls.count ? m.toolCalls[call] : nil
+                        add(.call(stored ?? ToolCall(id: NativeWire.string(item["call_id"]) ?? "", name: NativeWire.string(item["name"]) ?? "?",
+                                                     arguments: NativeWire.string(item["arguments"]) ?? "{}")))
+                        call += 1
+                    case "web_search_call":
+                        if case .object(let a)? = item["action"], let q = NativeWire.string(a["query"]) { add(.webSearch(q)) } else { add(.webSearch("search")) }
+                    default:
+                        break
+                    }
+                }
+                return (out, true)
             case .openai:
                 break
             }

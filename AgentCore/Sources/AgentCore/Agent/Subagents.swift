@@ -13,6 +13,9 @@ public struct AgentDefinition: Sendable, Hashable, Identifiable {
     public var source: URL?
     /// `isolation: worktree` in its file: it always works on a branch of its own.
     public var isolated = false
+    /// Its model may be the pool's choice when Settings leave subagents automatic (`SubagentRouting.routed`); false:
+    /// the session's model unless Settings name a subagent model.
+    public var poolRouted = true
     public var id: String { name }
 
     public init(name: String, description: String, instructions: String, tools: [String]? = nil, model: String? = nil,
@@ -39,7 +42,7 @@ public struct AgentDefinition: Sendable, Hashable, Identifiable {
         description: "Does a self-contained task with the same tools as you: research, edits, commands.",
         instructions: "Do the task completely. If you change files, say which ones and why.")
 
-    public static let builtIns = [explore, general]
+    public static let builtIns = [explore, general, searcher]
 }
 
 public enum AgentDefinitions {
@@ -59,13 +62,27 @@ public enum AgentDefinitions {
                 let name = (meta["name"] ?? url.deletingPathExtension().lastPathComponent).lowercased()
                 guard !name.isEmpty, name.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }),
                       !out.contains(where: { $0.name == name }) else { continue }
-                let tools = meta["tools"].map { $0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
+                let tools = list(meta["tools"])
                 out.append(withIsolation(meta["isolation"], AgentDefinition(name: name, description: meta["description"] ?? String(body.prefix(100)),
                                            instructions: body, tools: tools?.isEmpty == true ? nil : tools,
                                            model: meta["model"].flatMap { $0.isEmpty || $0 == "inherit" ? nil : $0 }, source: url)))
             }
         }
+        // Plugins' agents (U8), named `plugin:agent`; a plugin's can't replace another's.
+        for agent in Plugins.enabled(home: home, project: workspace).flatMap(\.agents) where !out.contains(where: { $0.name == agent.name }) {
+            out.append(agent)
+        }
         return out
+    }
+
+    /// A front-matter list as Claude Code's files write it: `Read, Grep`, `[Read, Grep]`, `["Read", "Grep"]`, or a
+    /// block list (`- Read` lines, which the front-matter reader joins into one line).
+    static func list(_ value: String?) -> [String]? {
+        guard let value else { return nil }
+        var v = value.trimmingCharacters(in: .whitespaces)
+        if v.hasPrefix("["), v.hasSuffix("]") { v = String(v.dropFirst().dropLast()) }
+        let parts = v.hasPrefix("- ") ? v.dropFirst(2).components(separatedBy: " - ") : v.components(separatedBy: ",")
+        return parts.map { Skills.unquote($0.trimmingCharacters(in: .whitespaces)) }.filter { !$0.isEmpty }
     }
 }
 
@@ -446,9 +463,19 @@ extension AgentLoop {
             if name == "MultiEdit" { return ["edit_file"] }
             return [name] + PermissionRules.claudeNames.filter { $0.value == name }.map(\.key)
         })
-        return own.filter { tool in
-            names.contains(tool.name)
+        return own.compactMap { tool in
+            // Deferred MCP tools (U6): the two tools, reaching only the servers and tools the agent lists.
+            if let search = tool as? MCPSearchTool {
+                let catalog = names.contains(tool.name) ? search.catalog : search.catalog.restricted(to: names)
+                return catalog.tools.isEmpty && !names.contains(tool.name) ? nil : MCPSearchTool(catalog: catalog)
+            }
+            if let call = tool as? MCPCallTool {
+                let catalog = names.contains(tool.name) ? call.catalog : call.catalog.restricted(to: names)
+                return catalog.tools.isEmpty && !names.contains(tool.name) ? nil : MCPCallTool(catalog: catalog)
+            }
+            let listed = names.contains(tool.name)
                 || (tool.name.hasPrefix("mcp__") && (names.contains("mcp") || names.contains { $0.hasPrefix("mcp__") && tool.name.hasPrefix($0 + "__") }))
+            return listed ? tool : nil
         }
     }
 
@@ -478,11 +505,14 @@ extension AgentLoop {
         var config = parent
         config.tools = tools
         config.subagents = nil                       // no subagents of subagents
+        config.research = nil                        // a searcher stops at a research run's limit; only its lead wraps up
         config.askUser = nil                         // the main agent asks the user; a subagent reports back
         config.presentPlan = nil                     // and presents plans
         config.memoryHome = nil                      // and keeps the project's memory
         config.snapshots = nil                       // the main run's snapshots cover its subagents' changes
         config.previousReply = nil                   // its cache starts with its own first request
+        config.worker = nil                          // routing is the main run's (I8_ROUTING_PLAN.md)
+        config.routing = .off
         config.promptCacheHour = parent.subagentCacheHour   // its requests follow each other within seconds
         config.sameToolsInEveryMode = false          // read-only in plan mode by what it's given
         // Runs of one kind under one session share a cache key: their prompts start alike (Codex keys its sub-requests
@@ -561,7 +591,8 @@ extension AgentLoop {
             config.approve = { r in
                 await emit(.subagentProgress(log.progress(runID, waiting: true)))
                 let answer = await approve(ApprovalRequest(call: r.call, summary: "[\(agent.name) subagent] " + r.summary, risk: r.risk,
-                                                           preview: r.preview, suggestedRule: r.suggestedRule, reason: r.reason))
+                                                           preview: r.preview, suggestedRule: r.suggestedRule, reason: r.reason,
+                                                           broaderRule: r.broaderRule, saveScope: r.saveScope))
                 await emit(.subagentProgress(log.progress(runID)))
                 return answer
             }

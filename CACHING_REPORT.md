@@ -331,7 +331,7 @@ COST_FLOOR_RESULTS.md's finding that provider routing made deepseek 2.4× dearer
 
 | # | Gap | Where | Effect |
 |---|---|---|---|
-| G1 | Compaction triggers at 70% of the model's window, so 700k on a 1M model, with no regard to price | `ContextBudget(compactAt: 0.7)` | every step re-reads up to 700k tokens; see section 5 |
+| G1 | ~~Compaction triggers at 70% of the model's window, so 700k on a 1M model~~ **Corrected 2026-11-07:** the window kurtkode uses is capped. On OpenAI-compatible endpoints (OpenRouter) and the ChatGPT plan it is the listed context or the default context length, whichever is smaller (this Mac: 131,072). On native APIs it is capped at 200k (`Endpoint.nativeContextCap`). So sessions compact at about 80–110k tokens, already near the cost optimum | `ContextBudget(compactAt: 0.7)`, `CLISession.prepareModel` | small: see section 5's correction |
 | G2 | The 5-minute TTL by default for everything | `promptCacheHour = false` | a pause of 5–60 min rewrites the whole history (+33% on this Mac's Claude Code data) |
 | G3 | Plan mode offers a different tool list; approving a plan mid-run swaps it (`switchMode`) | `PermissionPolicy.offered`, `AgentLoop.switchMode` | each switch invalidates tools, system and history: a full rewrite |
 | G4 | No `prompt_cache_key` / `prompt_cache_retention` to OpenAI | `WireFormat.encodeRequest` | pre-5.6 models lose routing affinity and the free 24 h retention |
@@ -376,6 +376,12 @@ threshold changes.
 The optimum is about 180k at a 0.05× read and about 140k at 0.1×. Compared with 700k, that is −34% and −49% of input
 cost. It is flat between 150k and 250k, so a round 200k default loses little.
 
+**Correction (2026-11-07).** The −34% and −49% figures compare with compacting at 700k. Kurtkode never gets
+there: its window is the default context length (131k on this Mac) on OpenRouter and the ChatGPT plan, and at most
+200k natively. So it compacts at about 80–110k, at or a little below the optimum, which is flat between about 100k
+and 200k. The large saving is real for tools that let the context grow to the model's full window, as Claude Code
+did on this Mac (average prompts of 290–370k tokens). For kurtkode the cap (Phase 2) changes little.
+
 Two cautions:
 1. Compaction is lossy, and a weaker continuation can cost more steps than it saves. That is the thing to measure
    (R1).
@@ -390,7 +396,7 @@ Effort: S = a day or less, M = a few days.
 
 | # | Change | Expected effect | Effort | How to measure |
 |---|---|---|---|---|
-| **R1** | **Cost-aware compaction.** Compact at `min(70% of window, cost-optimal T)`, with T from the formula and the model's read and write multipliers in `PriceList`. Expose it as "Compact at about N k tokens (cost)" with the window as the cap. Default about 200k for 0.05× readers and 150k for 0.1×. Keep the current threshold for local models, where the cache is free and re-processing is slow. | −30–50% input cost on long sessions; nothing on short ones | S–M | Replay or extend a real-sized task set (real4, a long session script) at 150k / 200k / 700k: cost, pass rate, steps. The pass rate is the risk |
+| **R1** | *(Corrected 2026-11-07: kurtkode already compacts at about 80–110k, G1; the saving below applies to Claude Code's 300k+ contexts, not kurtkode's.)* **Cost-aware compaction.** Compact at `min(70% of window, cost-optimal T)`, with T from the formula and the model's read and write multipliers in `PriceList`. Expose it as "Compact at about N k tokens (cost)" with the window as the cap. Default about 200k for 0.05× readers and 150k for 0.1×. Keep the current threshold for local models, where the cache is free and re-processing is slow. | −30–50% input cost on long sessions; nothing on short ones | S–M | Replay or extend a real-sized task set (real4, a long session script) at 150k / 200k / 700k: cost, pass rate, steps. The pass rate is the risk |
 | **R2** | **1-hour TTL for interactive main sessions on Anthropic, 5-minute for subagents, eval and `-p`.** This is Claude Code's policy. Also the OpenRouter Claude path. | −25% input cost on sessions with pauses (this Mac: $4,119 → $3,105) | S | `CacheWatch` misses after gaps; `cost report` cache share before and after |
 | **R3** | **A constant tool list.** Offer every tool in every mode and enforce plan mode in the permission check (a refusal explaining plan mode), as Claude Code does. `present_plan` is always offered. For MCP, keep the first request's list for the session, and use `defer_loading` or the inline-tools beta where available. | Removes a full rewrite at every plan-mode entry and approval: about 1.25–2× of the whole prompt each time | S–M | A WireDiff of the requests around a plan approval: the tools must be byte-identical |
 | **R4** | **OpenAI and OpenRouter parameters.** `prompt_cache_key` = session id (subagents `kind:parent`), `prompt_cache_retention: "24h"` on gpt-5.x ≤ 5.5, OpenRouter `session_id` on every request, and provider pins via `only`/`ignore` rather than `order` (check what the pool sends). | Restores provider stickiness (the deepseek 2.4× case) and free 24 h retention | S | Cross-run first-request cache reads on OpenRouter deepseek and ling; charge per run |

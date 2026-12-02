@@ -76,9 +76,10 @@ struct ModelCatalog {
                                maxOutput: m.maxOutputTokens, supportsReasoning: m.supportsReasoning, price: m.price,
                                imagesListed: m.supportsImages)
                 }
-            case .anthropic, .gemini:
-                // These always need the key, and list each model's context (capped: see `nativeContextCap`).
-                let models = try await ChatClient(endpoint: endpoint, apiKey: await apiKey()).models()
+            case .anthropic, .gemini, .chatgpt:
+                // These always need the key (the ChatGPT plan its sign-in's token, which the client fetches), and list
+                // each model's context where they give it (capped: see `nativeContextCap`).
+                let models = try await ChatClient(endpoint: endpoint, apiKey: endpoint.kind == .chatgpt ? nil : await apiKey()).models()
                 catalog.entries = models.map { m in
                     ModelEntry(id: m.id, displayName: m.displayName ?? m.id, isLoaded: true, loadedContext: nil,
                                maxContext: endpoint.manualContextLength ?? m.contextLength.map { min($0, Endpoint.nativeContextCap) },

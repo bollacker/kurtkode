@@ -71,7 +71,7 @@ final class ChatController: Identifiable {
         let client = ChatClient(endpoint: endpoint, apiKey: await app.apiKey(for: endpoint))
         let costs = CostSink(scope: CostScope(run: nil, agent: "main"), endpointID: endpoint.id) { [weak self] e in await self?.recordCost(e) }
         return await CommitMessage.write(diff: text, client: client, model: session.model,
-                                         limits: Pref.run.limits(for: profile, api: endpoint.kind.api), costs: costs)
+                                         limits: Pref.run.limits(for: profile, api: endpoint.api), costs: costs)
     }
 
     /// Keeps a long paste and gives the token that stands for it in the draft.
@@ -593,7 +593,19 @@ final class ChatController: Identifiable {
                                                    transcriptPath: app.sessionStore.fileURL(for: session.header).path)
         pendingProjectHooks = pending
         hookProblem = problem
+        pendingPlugins = Plugins.enabled(project: ws.root).filter { !$0.isApproved }
         return hooks.isEmpty ? nil : hooks
+    }
+
+    /// Plugins that are on but whose hooks and MCP servers wait for approval (U8).
+    var pendingPlugins: [Plugin] = []
+
+    func approvePlugin(_ plugin: Plugin) {
+        do {
+            try Plugins.approve(plugin)
+            pendingPlugins.removeAll { $0.name == plugin.name }
+            if let ws = workspace { Task { await app.reloadMCP(ws.root.path) } }
+        } catch { notice = error.localizedDescription }
     }
 
     /// Allow, ask, and deny rules from the user's and the project's settings files; notes the project's allow rules
@@ -717,7 +729,7 @@ final class ChatController: Identifiable {
     /// first, with the usual memory checks; if that fails, the subagent uses the session's model.
     func subagentModel(for agent: AgentDefinition, card: TaskCard) async -> SubagentModel? {
         let run = Pref.run
-        if agent.model == nil, run.subagentModel == nil, run.subagentAutomatic {
+        if SubagentRouting.routed(agent, settings: run) {
             guard let main = endpoint,
                   let r = SubagentRouting.automatic(card: card, main: main, mainModel: session.model, pool: app.pool,
                                                     endpoints: app.endpoints) else { return nil }
@@ -831,7 +843,44 @@ final class ChatController: Identifiable {
     }
 
     /// Built-in commands, then custom ones from `.md` files (read from disk each time, so edits show up).
-    var commands: [SlashCommand] { SlashCommands.all(workspace: workspace?.root, builtinSkills: Skills.builtin(Pref.run.builtinSkills)) }
+    /// The project's MCP prompts (U7) come last.
+    var commands: [SlashCommand] {
+        SlashCommands.all(workspace: workspace?.root, builtinSkills: Skills.builtin(Pref.run.builtinSkills))
+            + (session.header.workspace.map { app.mcpPromptCommands(for: $0) } ?? [])
+    }
+
+    /// An MCP prompt (U7): its server fills it in, and its text is sent as the message, with its images.
+    private func runPrompt(_ name: String, server: String, prompt: String, _ promptArguments: [MCPClient.PromptInfo.Argument], typed: String) {
+        guard let workspace = session.header.workspace else { return }
+        let values: [String: String]
+        do { values = try MCPPrompts.values(promptArguments, typed: typed, command: name) }
+        catch { notice = (error as? ToolFailure)?.message ?? error.localizedDescription; return }
+        let hub = app.mcpHub(for: workspace)
+        Task {
+            do {
+                let filled = try await hub.prompt(server: server, name: prompt, arguments: values)
+                var dropped = 0
+                if !filled.images.isEmpty {
+                    if acceptsImages {
+                        let dir = app.sessionStore.imagesDirectory(for: session.header)
+                        pendingImages += filled.images.compactMap { try? ImageStore.save($0.data, in: dir) }
+                    } else {
+                        dropped = filled.images.count
+                    }
+                }
+                guard !filled.text.isEmpty || !pendingImages.isEmpty else {
+                    notice = "The \(server) MCP server's \(prompt) prompt came back empty."
+                    return
+                }
+                if submit(filled.text.isEmpty ? "[The \(prompt) prompt's images.]" : filled.text), dropped > 0 {
+                    notice = "The prompt had \(dropped) image\(dropped == 1 ? "" : "s"), and \(shortName(session.model)) can't see images, so "
+                        + (dropped == 1 ? "it was" : "they were") + " left out."
+                }
+            } catch {
+                notice = "The \(server) MCP server couldn't fill in \(prompt): " + ((error as? ToolFailure)?.message ?? error.localizedDescription)
+            }
+        }
+    }
 
     /// Runs a slash command. Those that only change the app work even when the model can't be reached.
     func run(_ command: SlashCommand, arguments: String) {
@@ -841,12 +890,16 @@ final class ChatController: Identifiable {
             sendToModel(SlashCommands.expand(template, arguments: arguments))
             return
         }
+        if case .mcpPrompt(let server, let prompt, let promptArguments) = command.kind {
+            runPrompt(command.name, server: server, prompt: prompt, promptArguments, typed: arguments)
+            return
+        }
         draft = ""
         switch command.name {
         case "help":
             notice = commands.map { c in
                 "/\(c.name)\(c.argumentHint.isEmpty ? "" : " " + c.argumentHint)  \(c.description)"
-                    + (c.isBuiltIn ? "" : "  (custom)")
+                    + (c.origin.map { "  (\($0))" } ?? "")
             }.joined(separator: "\n")
         case "clear":
             Task { _ = try? await app.newSession(endpointID: session.endpointID, model: session.model,
@@ -859,7 +912,7 @@ final class ChatController: Identifiable {
             guard !arguments.isEmpty else { notice = "Give the question: /btw <question>."; break }
             guard let endpoint else { break }
             notice = "Asking on the side…"
-            let app = app, messages = session.messages, model = session.model, limits = Pref.run.limits(for: profile, api: endpoint.kind.api)
+            let app = app, messages = session.messages, model = session.model, limits = Pref.run.limits(for: profile, api: endpoint.api)
             Task { [weak self] in
                 let client = ChatClient(endpoint: endpoint, apiKey: await app.apiKey(for: endpoint))
                 let costs = CostSink(scope: CostScope(run: nil, agent: "main"), endpointID: endpoint.id) { [weak self] e in await self?.recordCost(e) }
@@ -903,10 +956,18 @@ final class ChatController: Identifiable {
                 let text = (try? await snaps.report(session: id, scope: scope, maxBytes: 0)) ?? "No snapshots."
                 notice = text.components(separatedBy: "\n\n").first
             }
+        case "check-citations":
+            checkCitations(arguments)
+        case "research":
+            startResearch(arguments)
+        case "goal", "loop":
+            startRepeating(command.name, arguments)
+        case "schedule":
+            scheduleCommand(arguments)
         case "review":
             Pref.d.set(InspectorView.Tab.changes.rawValue, forKey: "inspectorTab")
             Pref.d.set(true, forKey: "showInspector")
-            startReview(arguments.lowercased().hasPrefix("s") ? .session : .lastRun)
+            startReview(ReviewTarget.parse(arguments.split(separator: " ").map(String.init)))
         case "escalate":
             if isGenerating { notice = "Wait for the reply to finish, or stop it."; break }
             setAside()
@@ -938,7 +999,7 @@ final class ChatController: Identifiable {
     private var contextSummary: String {
         guard let limit = contextLimit else { return "The context length of \(session.model) isn't known." }
         let used = contextUsed ?? 0
-        let budget = ContextBudget(limit: limit, outputReserve: Pref.run.limits(for: profile, api: endpoint?.kind.api ?? .openai).maxTokens)
+        let budget = ContextBudget(limit: limit, outputReserve: Pref.run.limits(for: profile, api: endpoint?.api ?? .openai).maxTokens)
         return "Context: about \(ContextMeter.tokens(used)) of \(ContextMeter.tokens(limit)) tokens "
             + "(\(used * 100 / max(1, limit))%). The conversation is summarized at about "
             + "\(ContextMeter.tokens(budget.compactThreshold)); /compact does it now."
@@ -1014,15 +1075,15 @@ final class ChatController: Identifiable {
         }
     }
 
-    /// The session's base system prompt (no summary), built on first use and reused while the mode stays the same,
+    /// The session's base system prompt (no summary), built on first use and reused in every mode (its rules go in a note),
     /// and across restarts (the session records it).
     private func systemPrompt(tools: [any Tool]) async -> String {
         let text = await prompt.text(workspace: isChat && tools.isEmpty ? nil : workspace, tools: tools, mode: permissionMode,
                                      sandbox: Pref.sandbox(for: permissionMode), userPrompt: Pref.run.systemPrompt,
                                      addendum: profile.promptAddendum, isChat: isChat,
-                                     style: Pref.run.style(for: endpoint?.kind.api ?? .openai), subagents: !tools.isEmpty,
+                                     style: Pref.run.style(for: endpoint?.api ?? .openai), subagents: !tools.isEmpty,
                                      skills: !tools.isEmpty && workspace.map { !Skills.load(root: $0.root, builtin: Skills.builtin(Pref.run.builtinSkills)).isEmpty } == true,
-                                     recorded: session.recordedPrompt)
+                                     modeInNote: true, recorded: session.recordedPrompt)
         if let r = prompt.takeRecord() {
             session.recordedPrompt = r
             session.systemPrompt = r.text
@@ -1186,7 +1247,7 @@ final class ChatController: Identifiable {
               let pick = ReviewRouting.reviewer(for: run.setup.model, endpoint: endpoint, pool: app.pool, endpoints: app.endpoints) else { return }
         Task {
             guard let reviewer = await model(for: pick),
-                  let r = await reviewRun(run, on: reviewer, remote: pick.endpoint.isThirdParty, api: endpoint.kind.api) else { return }
+                  let r = await reviewRun(run, on: reviewer, remote: pick.endpoint.isThirdParty, api: endpoint.api) else { return }
             // Only while it's still the latest run and nothing else is going (a late review mustn't bring back a card).
             guard let verdict = r.verdict, verdict != .looksRight, session.runs.last?.id == run.id, task == nil else { return }
             review = r
@@ -1240,7 +1301,7 @@ final class ChatController: Identifiable {
             }
             if let r = o.toReasoning { reviewer.reasoning = r }
             if let p = o.toProviders { reviewer.providers = p }
-            guard let r = await reviewRun(run, on: reviewer, remote: target.isThirdParty, api: target.kind.api) else {
+            guard let r = await reviewRun(run, on: reviewer, remote: target.isThirdParty, api: target.api) else {
                 notice = "The run's change couldn't be gathered."
                 return
             }
@@ -1265,7 +1326,7 @@ final class ChatController: Identifiable {
         guard let offer = Escalation.offer(run: run?.id, reasons: reasons, source: source, endpoint: endpoint, model: run?.setup.model ?? session.model,
                                            pool: app.pool, endpoints: app.endpoints, contextTokens: contextUsed,
                                            changedFiles: run?.snapshots?.changed == true, unknownTier: unknownTier,
-                                           price: { r in app.catalogs[r.endpoint.id]?.entry(r.model)?.price ?? PriceList.price(api: r.endpoint.kind.api, model: r.model) })
+                                           price: { r in app.catalogs[r.endpoint.id]?.entry(r.model)?.price ?? PriceList.price(api: r.endpoint.api, model: r.model) })
         else {
             if source == "asked" { notice = "There's no stronger main model in the pool to escalate \(session.model) to (Settings → Pool)." }
             return
@@ -1336,17 +1397,218 @@ final class ChatController: Identifiable {
 
     /// Has another vendor's model from the pool review the change of `scope` (`/review`, the Changes tab's button). In
     /// a local session only reviewers on this Mac or its network are used. The verdict is kept as a judgment of the run.
-    func startReview(_ scope: ProjectSnapshots.Scope) {
+    var checkingCitations = false
+    // MARK: /goal, /loop and /schedule (U16)
+
+    /// The goal or loop under way: each run gets what it has left as its limits.
+    @ObservationIgnored private var repeating: RepeatRun?
+    /// Its progress, for the toolbar's menu; nil when none is under way.
+    var repeatStatus: String? {
+        didSet { repeatShort = repeatStatus == nil ? nil : repeating?.shortStatus }
+    }
+    /// The toolbar's label for it.
+    var repeatShort: String?
+    /// The wait before its next run.
+    @ObservationIgnored private var repeatNext: Task<Void, Never>?
+
+    /// What the session has spent, its subagent runs included, as the limits count it.
+    private func spentSoFar() async -> Double {
+        CostMeter.counted(session, runs: await app.sessionStore.ownSubagentRuns(of: session.header))
+    }
+
+    /// `/goal …` or `/loop …` (or `stop`).
+    func startRepeating(_ name: String, _ arguments: String) {
+        if arguments.lowercased() == "stop" { stopRepeating(); return }
+        guard repeating == nil else { notice = "A goal or loop is already under way: /\(name) stop ends it."; return }
+        guard !isGenerating else { notice = "Wait for the reply to finish, or stop it."; return }
+        Task {
+            let spent = await spentSoFar()
+            let (r, refusal) = name == "goal" ? RepeatRun.goal(arguments, spentBefore: spent) : RepeatRun.loop(arguments, spentBefore: spent)
+            guard let r else { notice = refusal; return }
+            repeating = r
+            r.runStarting()
+            repeatStatus = r.status()
+            if !submit(r.firstPrompt, fromDraft: false) { endRepeating(r, "It didn't start.") }
+            else { notice = r.summary }
+        }
+    }
+
+    /// Ends the goal or loop: the running reply stops, and no other run starts.
+    func stopRepeating() {
+        guard let r = repeating else { notice = "No goal or loop is under way."; return }
+        r.stop()
+        if task != nil { task?.cancel() } else { endRepeating(r, "Stopped.") }
+    }
+
+    private func endRepeating(_ r: RepeatRun, _ why: String) {
+        guard repeating === r else { return }
+        repeating = nil
+        repeatStatus = nil
+        repeatNext?.cancel()
+        repeatNext = nil
+        let line = r.endLine(why)
+        notice = line
+        Notifier.shared.post(title: session.displayTitle, body: line, session: session.header.id)
+    }
+
+    /// After a run of a goal or loop: counts it, runs the goal's check, and starts the next run or ends it.
+    private func repeatAfterRun(from: Int, stop: AgentStop?, meter: CostMeter?) async {
+        guard let r = repeating else { return }
+        let note = stop == .costLimit && meter?.onlyRunLimitReached == false ? meter?.reached : nil
+        let result = RepeatRun.RunResult(session: session, from: from, stop: stop, sessionSpent: await spentSoFar(), limitNote: note)
+        var check: RepeatRun.CheckResult?
+        if let command = r.needsCheck(stop), let workspace, !r.isOver {
+            repeatStatus = r.status() + " · checking"
+            let m = await UserShell.run(command, workspace: workspace, shell: shell)
+            let code = m.userCommand?.exitCode
+            check = RepeatRun.CheckResult(passed: code == 0, output: m.userCommand?.output ?? m.content, exitCode: code)
+        }
+        switch r.next(after: result, check: check) {
+        case .finished(let why):
+            endRepeating(r, why)
+        case .send(let text, let after):
+            repeatStatus = r.status() + (after > 0 ? " · next in " + RepeatRun.durationText(after) : "")
+            repeatNext = Task { [weak self] in
+                if after > 0 { try? await Task.sleep(for: .seconds(after)) }
+                // A message of the user's may be running: the next run waits for it.
+                while let self, self.task != nil || self.reloading, !Task.isCancelled { try? await Task.sleep(for: .seconds(1)) }
+                guard let self, !Task.isCancelled, self.repeating === r, !r.isOver else { return }
+                r.runStarting()
+                self.repeatStatus = r.status()
+                if !self.submit(text, fromDraft: false) { self.endRepeating(r, "Stopped: the next message couldn't be sent.") }
+            }
+        }
+    }
+
+    /// `/schedule …`: launchd jobs that run this project's prompts with the kurtkode command line.
+    func scheduleCommand(_ arguments: String) {
+        guard let root = workspace?.root else { notice = "A schedule runs in a project: open a project folder first."; return }
+        let model = endpoint.map { $0.name + ":" + session.model }
+        notice = Schedules.command(Schedules.words(arguments), folder: root.path, model: model, mode: Schedules.modeName(permissionMode),
+                                   program: Schedules.findProgram()).text
+    }
+
+    /// The research run the next send starts (`startResearch`), then the one running (U2).
+    @ObservationIgnored private var research: ResearchRun?
+    @ObservationIgnored private var activeResearch: ResearchRun?
+    /// The latest research report, shown in the inspector's Report tab; `reportVersion` changes when it's rewritten.
+    var researchReport: URL?
+    var reportVersion = 0
+    var finishingResearch = false
+
+    /// `/research [--limit DOLLARS] question` (U2): sends the lead's instructions as a research run, with its own
+    /// spending limit and searcher cap; the report's citations are checked when it ends.
+    func startResearch(_ arguments: String) {
+        guard let endpoint else { notice = "The session's endpoint is missing."; return }
+        guard let (question, limit) = ResearchRun.parse(arguments) else {
+            notice = "Give the question: /research [--limit DOLLARS] <question>"
+            return
+        }
+        if let why = ResearchRun.unavailable(workspace: workspace?.root, settings: Pref.run, api: endpoint.api, mode: permissionMode,
+                                             subagents: !tools.isEmpty) {
+            notice = why
+            return
+        }
+        guard let root = workspace?.root else { return }
+        let run = ResearchRun(question: question, report: ResearchRun.reportPath(question: question, root: root),
+                              limit: limit ?? Pref.run.researchCostLimit)
+        research = run
+        if !submit(run.prompt, fromDraft: false) { research = nil }
+    }
+
+    /// After a research run: the report marked if cut short, its citations checked by the session's model, and the
+    /// report shown in the inspector.
+    private func finishResearch(_ run: ResearchRun, stop: AgentStop) {
+        guard let root = workspace?.root, let endpoint else { return }
+        finishingResearch = true
+        let ref = ModelRef(endpointID: endpoint.id, model: session.model)
+        let limits = Pref.run.limits(for: profile, api: endpoint.api)
+        Task {
+            defer { finishingResearch = false }
+            let judge = await model(for: ref)
+            let costs = judge.map { j in
+                CostSink(scope: CostScope(run: nil, agent: "main", userMessage: nil), endpointID: j.endpointID,
+                         emit: { [weak self] e in await MainActor.run { self?.recordCost(e) } })
+            }
+            if FileManager.default.fileExists(atPath: root.appending(path: run.report).path) {
+                notice = "Checking the report's citations…"
+            }
+            let outcome = await run.finish(root: root, stop: stop, judge: judge, costs: costs, limits: limits) { [weak self] line in
+                await MainActor.run { self?.notice = line }
+            }
+            notice = outcome.text
+            if let report = outcome.report {
+                researchReport = report
+                reportVersion += 1
+                Pref.d.set(InspectorView.Tab.report.rawValue, forKey: "inspectorTab")
+                Pref.d.set(true, forKey: "showInspector")
+            }
+        }
+    }
+
+    /// Parts (hunks) of the Changes tab the user marked as reviewed (U10), by file and content: one that changes again
+    /// shows again. Kept while the app runs.
+    var keptParts: Set<String> = []
+
+    static func partKey(_ path: String, _ hunk: [Substring]) -> String {
+        path + "\u{0}" + hunk.dropFirst().joined(separator: "\n")      // without the "@@" line, whose numbers move
+    }
+
+    /// `/check-citations FILE [-m endpoint:model]` (U2c): checks a report's citations and writes the results into it. The
+    /// judge, where a quote doesn't settle a citation, is the session's model unless `-m` names another.
+    func checkCitations(_ arguments: String) {
+        guard !checkingCitations else { notice = "A citation check is already running."; return }
+        guard let root = workspace?.root, let endpoint else { notice = "/check-citations needs a project folder."; return }
+        var words = arguments.split(separator: " ").map(String.init)
+        var named: String?
+        if let i = words.firstIndex(of: "-m"), i + 1 < words.count { named = words[i + 1]; words.removeSubrange(i...(i + 1)) }
+        var path = words.joined(separator: " ").trimmingCharacters(in: .whitespaces)
+        if path.hasPrefix("@") { path.removeFirst() }
+        guard !path.isEmpty else { notice = "Give the report to check: /check-citations FILE [-m endpoint:model]"; return }
+        path = (path as NSString).expandingTildeInPath
+        let file = path.hasPrefix("/") ? URL(fileURLWithPath: path) : root.appending(path: path)
+        guard FileManager.default.fileExists(atPath: file.path) else { notice = "There's no \(path)."; return }
+        var ref = ModelRef(endpointID: endpoint.id, model: session.model)
+        if let named {
+            let parts = named.split(separator: named.contains("|") ? "|" : ":", maxSplits: 1).map(String.init)
+            guard parts.count == 2, let e = app.endpoints.first(where: { $0.name.lowercased() == parts[0].lowercased() }) else {
+                notice = "No endpoint named \(named.split(separator: ":").first.map(String.init) ?? named); give endpoint:model."
+                return
+            }
+            ref = ModelRef(endpointID: e.id, model: parts[1])
+        }
+        checkingCitations = true
+        notice = "Checking citations in \(path)…"
+        let profile = profile, api = endpoint.api
+        Task {
+            defer { checkingCitations = false }
+            guard let judge = await model(for: ref) else { notice = "\(ref.model) couldn't be reached."; return }
+            let costs = CostSink(scope: CostScope(run: nil, agent: "main", userMessage: nil), endpointID: judge.endpointID,
+                                 emit: { [weak self] e in await MainActor.run { self?.recordCost(e) } })
+            do {
+                let report = try await CitationCheck.check(file: file, judge: judge, costs: costs,
+                                                           limits: Pref.run.limits(for: profile, api: api)) { [weak self] line in
+                    await MainActor.run { self?.notice = line }
+                }
+                let bad = report.results.filter { !$0.isGood }
+                notice = "\(path): \(report.summary)."
+                    + (report.results.isEmpty ? "" : " The results are in its \"## Citation check\" section"
+                       + (bad.isEmpty ? "." : "; \(bad.count) claim\(bad.count == 1 ? " is" : "s are") marked in the text."))
+            } catch { notice = "Couldn't check \(path): \(error.localizedDescription)" }
+        }
+    }
+
+    func startReview(_ target: ReviewTarget) {
         guard !reviewing else { return }
         guard let endpoint else { notice = "The session's endpoint is missing."; return }
         reviewing = true
         review = nil
-        let snaps = snapshots, current = session, app = app
+        let snaps = snapshots, current = session, app = app, root = workspace?.root
         Task {
             defer { reviewing = false }
             do {
-                var input = try await ReviewInput.gather(scope: scope, session: current, snapshots: snaps)
-                guard !input.diff.isEmpty || input.run != nil else { notice = "Nothing to review yet."; return }
+                var input = try await ReviewInput.gather(target, session: current, snapshots: snaps, root: root)
+                guard !input.diff.isEmpty || input.run != nil else { notice = "Nothing to review in \(target.label)."; return }
                 // Another vendor than every model that made the change (the session may have switched since).
                 let vendors = input.vendors.isEmpty ? [ModelVendor.of(current.model, endpoint: endpoint)] : input.vendors
                 guard let pick = ReviewRouting.reviewer(excluding: vendors, session: endpoint, pool: app.pool, endpoints: app.endpoints) else {
@@ -1360,7 +1622,7 @@ final class ChatController: Identifiable {
                 let costs = CostSink(scope: CostScope(run: input.run?.id, agent: "main", userMessage: input.run?.userMessage),
                                      endpointID: reviewer.endpointID, emit: { [weak self] e in await MainActor.run { self?.recordCost(e) } })
                 let result = await CodeReview.run(reviewer, prompt: input.prompt, costs: costs, meter: nil,
-                                                  limits: Pref.run.limits(for: profile, api: endpoint.kind.api))
+                                                  limits: Pref.run.limits(for: profile, api: endpoint.api))
                 review = result
                 notice = input.withheld.isEmpty ? nil : "Left out of the review (withheld from remote models): " + input.withheld.joined(separator: ", ")
                 if let run = input.run {
@@ -1368,7 +1630,7 @@ final class ChatController: Identifiable {
                     session.judgments.append(j)
                     persist(.judgment(j))
                 }
-            } catch { notice = "Couldn't gather the change: \(error.localizedDescription)" }
+            } catch { notice = "Couldn't review \(target.label): \(error.localizedDescription)" }
         }
     }
 
@@ -1424,7 +1686,7 @@ final class ChatController: Identifiable {
         guard model != session.model || ep != session.endpointID else { return }
         setAside()
         if let e = app.endpoint(ep), let tokens = contextUsed,
-           let note = PriceList.switchNote(promptTokens: tokens, api: e.kind.api, model: model,
+           let note = PriceList.switchNote(promptTokens: tokens, api: e.api, model: model,
                                            fromThinking: Self.lastReplyThinks(session), cacheHour: Pref.run.cacheHour(interactive: true).main) {
             notice = "Switched to \(model). " + note
         }
@@ -1442,6 +1704,8 @@ final class ChatController: Identifiable {
 
     /// A notification for a run's end, when kurtkode isn't the front app.
     private func notifyFinished(_ stop: AgentStop) {
+        // A goal's or loop's runs: one notification when it ends.
+        guard repeating == nil else { return }
         let title = session.displayTitle
         let text: String
         switch stop {
@@ -1468,7 +1732,7 @@ final class ChatController: Identifiable {
         guard ref.model != session.model || ref.endpointID != session.endpointID, let tokens = contextUsed, tokens >= 8000,
               let e = app.endpoint(ref.endpointID) else { return nil }
         // Claude and Gemini: cache writes included; a listed price (OpenRouter): the history read once at full price.
-        let c = PriceList.switchCost(promptTokens: tokens, api: e.kind.api, model: ref.model, cacheHour: Pref.run.cacheHour(interactive: true).main)
+        let c = PriceList.switchCost(promptTokens: tokens, api: e.api, model: ref.model, cacheHour: Pref.run.cacheHour(interactive: true).main)
             ?? app.catalogs[e.id]?.entry(ref.model)?.price.map { Double(tokens) * $0.standard.input / 1e6 }
         guard let c else { return nil }
         return c < 0.01 ? String(format: "≈$%.3f to switch", c) : String(format: "≈$%.2f to switch", c)
@@ -1515,13 +1779,22 @@ final class ChatController: Identifiable {
         let turnKey = TurnKey(session.lastRequest?.id ?? UUID())
         var setup = SessionRun(
             session: session, store: app.sessionStore, settings: run, profile: profile, endpointID: endpoint.id,
-            api: endpoint.kind.api, permissionRules: loadPermissionRules(),
+            api: endpoint.api, permissionRules: loadPermissionRules(),
             mode: permissionMode, rules: sessionRules, tools: tools, workspace: workspace, shell: shell,
             contextLimit: contextLimit, sandbox: Pref.sandbox(for: permissionMode), turn: turnKey, checkpoints: checkpoints,
             approve: { [weak self] request in await self?.requestApproval(request) ?? .deny(feedback: nil) },
             hooks: loadHooks(), subagentModel: { [weak self] agent, card in await self?.subagentModel(for: agent, card: card) })
         setup.config.takeInput = { [weak self] in await self?.takeQueued(turnKey) ?? [] }
+        // "Save for …" on a card: a project's rule in its settings, a chat's (no project) in the user's.
+        setup.config.ruleSaver = RuleSaver(root: isChat ? nil : workspace?.root, approvals: app.permissionApprovals)
         setup.config.subagents?.control = subagentControl
+        if let r = research {
+            setup.research(r)
+            research = nil
+            activeResearch = r
+        }
+        if let r = repeating { setup.repeating(r) }
+        let repeatFrom = session.messages.count
         if let ref = run.graderModel { setup.config.subagents?.grader = { [weak self] _, _ in await self?.model(for: ref) } }
         do {
             let main = endpoint, pool = app.pool, endpoints = app.endpoints
@@ -1586,12 +1859,26 @@ final class ChatController: Identifiable {
                 setup.config.fallback = FallbackModel(client: ChatClient(endpoint: e, apiKey: await app.apiKey(for: e)), model: ref.model,
                                                       historyShape: p.history, temperature: p.temperature, endpointID: e.id)
             }
+            // On the ChatGPT plan: where the run goes on at the plan's limit (the next pool model, at its price).
+            if endpoint.kind == .chatgpt, let r = app.pool.planLimitFallback(endpoints: app.endpoints) {
+                let p = app.profile(r.endpoint.id, r.model)
+                setup.config.planLimitFallback = FallbackModel(client: ChatClient(endpoint: r.endpoint, apiKey: await app.apiKey(for: r.endpoint)),
+                                                               model: r.model, historyShape: p.history, temperature: p.temperature,
+                                                               endpointID: r.endpoint.id)
+            }
             // Tools from the project's MCP servers (waiting briefly for any still starting).
-            if let mcpWorkspace { setup.config.tools += await app.mcpTools(for: mcpWorkspace) }
+            var mcpNote: String?
+            if let mcpWorkspace {
+                let offer = await app.mcpTools(for: mcpWorkspace, mode: Pref.run.mcpToolMode, history: session.messagesInContext)
+                setup.config.tools += offer.tools
+                mcpNote = offer.note
+            }
             await setup.countSubagentSpending(session: session, store: app.sessionStore)
             await setup.countDailySpending(settings: Pref.run, store: app.sessionStore, workspace: session.header.workspace, main: endpoint)
             // The summary goes in via config, so the frozen base prompt stays byte-identical.
             let system = await systemPrompt(tools: setup.offeredTools)
+            await setup.capContextForCost(settings: Pref.run, client: client, model: model, session: session,
+                                          fixedTokens: TokenEstimator().tokens([.system(system)], tools: setup.offeredTools.map(\.definition)))
             // The skill router (by default for OpenAI-compatible servers): which skill fits the request, said after it.
             var history = setup.history
             let routeNote = await setup.routeSkill(client: client, model: model, routing: run.skillRouting,
@@ -1601,15 +1888,30 @@ final class ChatController: Identifiable {
             // A resumed session keeps its prompt; the date and git status it states go after the user's message.
             var serverNote: String?
             if let mcpWorkspace { serverNote = await app.mcpHub(for: mcpWorkspace).instructionNote(alreadySent: session.messagesInContext) }
-            for m in [prompt.takeNote().map(FrozenSystemPrompt.noteMessage), routeNote, serverNote.map(FrozenSystemPrompt.noteMessage)].compactMap({ $0 }) {
+            // The mode's rules, when they changed (or the session is new): a note, so the prompt stays the same.
+            let modeNote = prompt.takeModeNote(history: history).map(FrozenSystemPrompt.noteMessage)
+            for m in [modeNote, prompt.takeNote().map(FrozenSystemPrompt.noteMessage), routeNote, serverNote.map(FrozenSystemPrompt.noteMessage),
+                      mcpNote.map(FrozenSystemPrompt.noteMessage)].compactMap({ $0 }) {
                 session.messages.append(m)
                 persist(.message(m))
                 history.append(m)
+            }
+            // U18: what had uncommitted changes before the run, so only the run's own edits are committed after it.
+            let committing = run.autoCommit && workspace != nil
+            let dirtyBefore = committing ? await AutoCommit.dirty(workspace!.root) : nil
+            // A goal's time limit stops the run when it's reached.
+            let deadline = repeating?.deadline.map { d in
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(max(0, d.timeIntervalSinceNow)))
+                    if !Task.isCancelled { self?.task?.cancel() }
+                }
             }
             await AgentLoop.run(client: client, model: model, systemPrompt: system, history: history,
                                 config: setup.config, workspace: workspace) { [weak self] event in
                 await MainActor.run { self?.handle(event) }
             }
+            deadline?.cancel()
+            let meter = setup.config.costMeter
             streaming = nil
             streamStartedAt = nil
             for a in approvals { a.resume(.deny(feedback: nil)) }
@@ -1621,11 +1923,20 @@ final class ChatController: Identifiable {
             runStartedAt = nil
             isCompacting = false
             promptEstimate = nil
+            if committing, lastFinish == .completed, let root = workspace?.root {
+                let changed = AutoCommit.changedFiles(Array(session.messages.dropFirst(repeatFrom)), root: root)
+                if let note = await AutoCommit.commit(root: root, changed: changed, dirtyBefore: dirtyBefore,
+                                                      request: session.lastRequest?.content ?? "", model: model,
+                                                      trailer: run.autoCommitTrailer) {
+                    notice = note
+                }
+            }
             task = nil
             releaseRunLock()
             await reloadIfChangedElsewhere()
             afterRun()
             writeTitle()
+            await repeatAfterRun(from: repeatFrom, stop: lastFinish, meter: meter)
         }
     }
 
@@ -1645,7 +1956,7 @@ final class ChatController: Identifiable {
               let (endpoint, model, profile) = titleTarget,
               FileManager.default.fileExists(atPath: app.sessionStore.fileURL(for: session.header).path) else { return }
         titleAsked = true
-        let app = app, limits = Pref.run.limits(for: profile, api: endpoint.kind.api)
+        let app = app, limits = Pref.run.limits(for: profile, api: endpoint.api)
         Task { [weak self] in
             let client = ChatClient(endpoint: endpoint, apiKey: await app.apiKey(for: endpoint))
             let costs = CostSink(scope: CostScope(run: nil, agent: "main"), endpointID: endpoint.id) { [weak self] e in
@@ -1744,6 +2055,10 @@ final class ChatController: Identifiable {
         case .subagentFinished(let id, let end):
             if let i = subagents.firstIndex(where: { $0.id == id }) { subagents[i].finish(end) }
         case .finished(let stop):
+            if let r = activeResearch {
+                activeResearch = nil
+                finishResearch(r, stop: stop)
+            }
             notifyFinished(stop)
             lastFinish = stop
             if stop != .cancelled, app.lastSelectedSession != id { unread = true }

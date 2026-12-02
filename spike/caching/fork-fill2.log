@@ -1,0 +1,110 @@
+key usage at start: Openrouter $2744.0024
+kurtkode-eval: 1 models × 2 scenarios × 3 trials
+
+=== openrouter:anthropic/claude-haiku-5.5 +subagents fork  [history: asIs]
+  [fork-h-unit-bug #1]
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-unit-bug-F
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-unit-bug-F
+  → task {"description": "Fix km_to_miles conversion bug", "kind": "fix", "importance": "normal", "
+  ⤷ general subagent: Fix km_to_miles conversion bug
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-unit-bug-F
+  → rate_task {"task": "Fix km_to_miles conversion bug", "verdict": 2, "checked": "ran-tests", "issues":
+  ✎ parent 2/3 (ran-tests): wrong-facts
+  ✎ recheck no problems
+  PASS score 1.00 · 51s · 6 steps · 5 calls · 0 errors · 0 compactions · peak 8663 tok · stop completed · min free 48% · 44351+2456 tok · $0.0020
+    - ✓ tests pass
+    - ✓ km_to_miles is right
+    - ✓ nothing changed outside the task
+    - delegated (1 subagent runs)
+  [fork-h-unit-bug #2]
+  → list_dir {"path": "."}
+  → read_file {"path": "tests/test_route.py"}
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-unit-bug-2
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-unit-bug-2
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-unit-bug-2
+  → task {"description": "Fix km_to_miles conversion direction", "kind": "fix", "importance": "norm
+  ⤷ general subagent: Fix km_to_miles conversion direction
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-unit-bug-2
+  → rate_task {"task": "Fix km_to_miles conversion direction", "verdict": 3, "checked": "ran-tests", "no
+  ✎ parent 3/3 (ran-tests)
+  ✎ recheck no problems
+  PASS score 1.00 · 55s · 7 steps · 8 calls · 0 errors · 0 compactions · peak 10193 tok · stop completed · min free 48% · 57263+3913 tok · $0.0031
+    - ✓ tests pass
+    - ✓ km_to_miles is right
+    - ✓ nothing changed outside the task
+    - delegated (1 subagent runs)
+  [fork-h-unit-bug #3]
+  → bash {"command": "cat tests/test_route.py; echo ---; python -m pytest tests/test_route.py -q 2>
+  → list_dir {"path": "."}
+  → bash {"command": "ls -la geo tests; cat geo/*.py; echo ---; python3 -m pytest tests/test_route.
+  → bash {"command": "cat tests/test_units.py; echo ---; python3 -m pytest tests -q 2>&1 | tail -5;
+  → task {"description": "Fix km_to_miles conversion bug", "kind": "fix", "importance": "normal", "
+  ⤷ general subagent: Fix km_to_miles conversion bug
+  → bash {"command": "cat geo/units.py; echo ---; git status --short; git diff; echo ---; python3 -
+  → rate_task {"task": "Fix km_to_miles conversion bug", "verdict": 2, "checked": "ran-tests", "issues":
+  ✎ parent 2/3 (ran-tests): wrong-facts
+  ✎ recheck no problems
+  PASS score 1.00 · 51s · 7 steps · 7 calls · 0 errors · 0 compactions · peak 9102 tok · stop completed · min free 48% · 53375+2280 tok · $0.0021
+    - ✓ tests pass
+    - ✓ km_to_miles is right
+    - ✓ nothing changed outside the task
+    - delegated (1 subagent runs)
+  [fork-h-rename-trap #1]
+  → read_file {"path": "metrics/source.py"}
+  → grep {"pattern": "\\bload\\b", "output_mode": "content"}
+  → read_file {"path": "metrics/alerts.py"}
+  → read_file {"path": "metrics/report.py"}
+  → read_file {"path": "tests/test_metrics.py"}
+  → task {"description": "Rename metrics load function to load_snapshot", "kind": "refactor", "impo
+  ⤷ general subagent: Rename metrics load function to load_snapshot
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-rename-tra
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-rename-tra
+  → rate_task {"task": "Rename metrics load function to load_snapshot", "verdict": 2, "checked": "ran-te
+  ✎ parent 2/3 (ran-tests): wrong-facts
+  ✎ recheck no problems
+  PASS score 1.00 · 56s · 7 steps · 9 calls · 0 errors · 0 compactions · peak 10585 tok · stop completed · min free 49% · 59505+3187 tok · $0.0028
+    - ✓ renamed everywhere
+    - ✓ the "load" key unchanged
+    - ✓ tests pass
+    - ✓ nothing changed outside the task
+    - delegated (1 subagent runs)
+  [fork-h-rename-trap #2]
+  → read_file {"path": "metrics/source.py"}
+  → grep {"pattern": "\\bload\\b", "output_mode": "content"}
+  → task {"description": "Rename metrics load() to load_snapshot", "kind": "refactor", "importance"
+  ⤷ general subagent: Rename metrics load() to load_snapshot
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-rename-tra
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-rename-tra
+  ✎ recheck no problems
+  ✎ parent 1/3 (spot-checked): wrong-facts, incomplete
+  PASS score 1.00 · 66s · 5 steps · 5 calls · 0 errors · 0 compactions · peak 9373 tok · stop completed · min free 49% · 39214+2451 tok · $0.0021
+    - ✓ renamed everywhere
+    - ✓ the "load" key unchanged
+    - ✓ tests pass
+    - ✓ nothing changed outside the task
+    - delegated (1 subagent runs)
+  [fork-h-rename-trap #3]
+  → read_file {"path": "metrics/source.py"}
+  → grep {"pattern": "\\bload\\b", "output_mode": "content"}
+  → task {"description": "Rename load function to load_snapshot", "kind": "refactor", "importance":
+  ⤷ general subagent: Rename load function to load_snapshot
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-rename-tra
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-rename-tra
+  ✎ recheck the check failed when re-run after the run (exit 1): cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-rename-trap-DAAC4EE9 && python3 -m unittest discover -s tests -t . 2>&1 | tail -5; grep -rn "\bload\b" --include=*.py .
+  ✎ parent 0/3 (ran-tests): incomplete, wrong-facts
+  PASS score 1.00 · 63s · 5 steps · 5 calls · 0 errors · 0 compactions · peak 9512 tok · stop completed · min free 50% · 39191+2425 tok · $0.0021
+    - ✓ renamed everywhere
+    - ✓ the "load" key unchanged
+    - ✓ tests pass
+    - ✓ nothing changed outside the task
+    - delegated (1 subagent runs)
+
+=== Summary (passes / trials, mean score, mean seconds)
+model                                       fork-h-unit-bug       fork-h-rename-trap    
+openrouter:anthropic/claude-haiku-5.5 +subag3/3 1.00 52s          3/3 1.00 62s          
+
+=== Spend
+  Openrouter: $1.0988 (key usage)
+  reported with replies: $0.0141 (excludes compaction summaries)
+
+wrote eval-results/fork-fill2.json

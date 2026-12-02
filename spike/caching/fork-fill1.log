@@ -1,0 +1,42 @@
+key usage at start: Openrouter $2743.6103
+kurtkode-eval: 1 models × 1 scenarios × 2 trials
+
+=== openrouter:anthropic/claude-haiku-5.5 +subagents fork  [history: asIs]
+  [fork-h-config-migrate #1]
+  → bash {"command": "git ls-files | head -100; echo ---; cat settings.ini; echo ---; cat config.py
+  → task {"description": "Migrate settings.ini to settings.json", "kind": "refactor", "importance":
+  ⤷ general subagent: Migrate settings.ini to settings.json
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-config-mig
+  → rate_task {"task": "Migrate settings.ini to settings.json", "verdict": 2, "checked": "read-the-files
+  ✎ parent 2/3 (read-the-files): wrong-facts
+  ✎ recheck no problems
+  PASS score 1.00 · 59s · 5 steps · 4 calls · 0 errors · 0 compactions · peak 8868 tok · stop completed · min free 48% · 38064+2805 tok · $0.0022
+    - ✓ settings.json has the typed values
+    - ✓ config.py reads JSON
+    - ✓ tests pass
+    - ✓ nothing changed outside the task
+    - delegated (1 subagent runs)
+  [fork-h-config-migrate #2]
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-config-mig
+  → task {"description": "Migrate settings.ini to settings.json", "kind": "edit", "importance": "no
+  ⤷ general subagent: Migrate settings.ini to settings.json
+  → bash {"command": "cd /var/folders/3q/cv7vtc9n2xgcd8n7bt_8z6k00000z9/T/kk-eval-fork-h-config-mig
+  → rate_task {"task": "Migrate settings.ini to settings.json", "verdict": 2, "checked": "ran-tests", "i
+  ✎ parent 2/3 (ran-tests): wrong-facts
+  ✎ recheck no problems
+  PASS score 1.00 · 56s · 5 steps · 4 calls · 0 errors · 0 compactions · peak 9330 tok · stop completed · min free 48% · 39441+2988 tok · $0.0023
+    - ✓ settings.json has the typed values
+    - ✓ config.py reads JSON
+    - ✓ tests pass
+    - ✓ nothing changed outside the task
+    - delegated (1 subagent runs)
+
+=== Summary (passes / trials, mean score, mean seconds)
+model                                       fork-h-config-migrate 
+openrouter:anthropic/claude-haiku-5.5 +subag2/2 1.00 57s          
+
+=== Spend
+  Openrouter: $0.3921 (key usage)
+  reported with replies: $0.0045 (excludes compaction summaries)
+
+wrote eval-results/fork-fill1.json

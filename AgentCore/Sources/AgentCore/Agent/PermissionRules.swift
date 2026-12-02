@@ -62,7 +62,7 @@ public struct PermissionRules: Sendable, Hashable {
 
     /// kurtkode's tools under Claude Code's names. Read and Edit rules also cover the other tools that read or change files.
     static let claudeNames = ["bash": "Bash", "read_file": "Read", "edit_file": "Edit", "write_file": "Write", "grep": "Grep", "web_fetch": "WebFetch",
-                              "glob": "Glob", "list_dir": "LS", "todo_write": "TodoWrite", "task": "Task",
+                              "web_search": "WebSearch", "glob": "Glob", "list_dir": "LS", "todo_write": "TodoWrite", "task": "Task",
                               "skill": "Skill", "ask_user": "AskUserQuestion",
                               "bash_output": "BashOutput", "kill_shell": "KillShell"]
     static let readers: Set<String> = ["read_file", "grep", "glob", "list_dir"]
@@ -202,7 +202,11 @@ public struct PermissionRules: Sendable, Hashable {
         let commands = parsed ?? ShellSplit.commands(command)
         if action == .allow {
             let simple = !PermissionPolicy.compoundMarkers.contains { command.contains($0) }
-            return simple && commands.count == 1 && commandMatches(commands[0].joined(separator: " "), spec)
+            guard simple, commands.count == 1 else { return false }
+            if commandMatches(commands[0].joined(separator: " "), spec) { return true }
+            // Safe assignments in front (`LANG=C`) are looked past, as by the session's rules (`SafeEnv`).
+            guard let stripped = SafeEnv.strip(commands[0]), stripped.count < commands[0].count else { return false }
+            return commandMatches(stripped.joined(separator: " "), spec)
         }
         return commands.contains { words in
             ShellSplit.opaqueReason(words) == nil && commandMatches(words.joined(separator: " "), spec) || commandMatches(ShellSplit.unwrap(words).joined(separator: " "), spec)
@@ -332,6 +336,15 @@ extension PermissionRules {
     public static func projectFiles(_ root: URL) -> [URL] {
         [".kurtkode/settings.json", ".kurtkode/settings.local.json", ".claude/settings.json", ".claude/settings.local.json"]
             .map { root.appending(path: $0) }
+    }
+
+    /// The project's allow rules, each with the file it's in, as `load` reads them (files it can't read are skipped).
+    static func projectAllow(_ root: URL) -> [(rule: String, file: String)] {
+        projectFiles(root).flatMap { url -> [(rule: String, file: String)] in
+            guard let s = try? PermissionsSection.load(url) else { return [] }
+            let name = String(url.path.dropFirst(root.path.count + 1))
+            return (s.allow ?? []).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.map { ($0, name) }
+        }
     }
 
     /// The rules for a run in `root`, the project's allow rules waiting for approval (fingerprint and the rules, for the

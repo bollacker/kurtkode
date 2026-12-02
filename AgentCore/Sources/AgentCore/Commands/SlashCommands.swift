@@ -6,6 +6,8 @@ public struct SlashCommand: Sendable, Hashable, Identifiable {
         case builtIn
         /// A prompt template from a `.md` file; sent to the model after expansion.
         case custom(template: String, source: URL)
+        /// A prompt from an MCP server (U7), as `/mcp__server__prompt`: the server fills it in, and its text is sent.
+        case mcpPrompt(server: String, prompt: String, arguments: [MCPClient.PromptInfo.Argument])
     }
 
     public var name: String
@@ -23,6 +25,14 @@ public struct SlashCommand: Sendable, Hashable, Identifiable {
     }
 
     public var isBuiltIn: Bool { kind == .builtIn }
+    /// What a command list says it is beside its name: nothing for a built-in.
+    public var origin: String? {
+        switch kind {
+        case .builtIn: nil
+        case .custom: "custom"
+        case .mcpPrompt: "MCP"
+        }
+    }
     /// Built-ins that do their work without arguments run as soon as they're picked.
     public var runsWithoutArguments: Bool { argumentHint.isEmpty || argumentHint.hasPrefix("[") }
 }
@@ -39,9 +49,14 @@ public enum SlashCommands {
         SlashCommand(name: "mode", description: "Set the permission mode", argumentHint: "<ask | edits | plan | auto>"),
         SlashCommand(name: "init", description: "Have the agent write AGENTS.md for this project"),
         SlashCommand(name: "retry", description: "Run the last reply again"),
-        SlashCommand(name: "diff", description: "Show what the latest run changed (or the whole session, what's uncommitted, or the branch)", argumentHint: "[session | uncommitted | branch]"),
+        SlashCommand(name: "diff", description: "Show what the latest run changed (or the whole session, what's uncommitted, or the branch); parts, revert N", argumentHint: "[session | uncommitted | branch | parts | revert N]"),
         SlashCommand(name: "escalate", description: "Hand the request to the next tier's model in the pool, with this run's changes", argumentHint: "[why]"),
-        SlashCommand(name: "review", description: "Have another vendor's model review the latest change (or the session's)", argumentHint: "[session] [-m model]"),
+        SlashCommand(name: "review", description: "Have another vendor's model review the latest change, the session's, what's uncommitted, a branch's work or a commit", argumentHint: "[session | uncommitted | branch [name] | commit <ref>] [-m model]"),
+        SlashCommand(name: "check-citations", description: "Check a report's citations: each page fetched, its quote found, its claim judged", argumentHint: "<file> [-m model]"),
+        SlashCommand(name: "research", description: "Research a question on the web with searcher subagents; the report, with checked citations, goes in research/", argumentHint: "<question> [--limit dollars]"),
+        SlashCommand(name: "goal", description: "Keep the agent working toward a goal until it's met or a limit is reached; a dollar limit is required", argumentHint: "--limit DOLLARS [--steps N] [--time 30m] [--check \"COMMAND\"] <goal> | stop"),
+        SlashCommand(name: "loop", description: "Run a prompt again and again, every so often or back to back, until a limit is reached; a dollar limit is required", argumentHint: "[INTERVAL] --limit DOLLARS [--times N] [--steps N] [--time 2h] <prompt> | stop"),
+        SlashCommand(name: "schedule", description: "Run a prompt in this project on a schedule (launchd and the kurtkode command line), with a dollar limit", argumentHint: "[list | add NAME (--every 1h | --at 09:30 [--on mon,fri]) --limit DOLLARS \"PROMPT\" | remove NAME | run NAME | log NAME]"),
         SlashCommand(name: "rewind", description: "Go back to before a request: files, conversation, or both", argumentHint: "[N] [files | chat]"),
         SlashCommand(name: "btw", description: "Ask a quick question on the side; it doesn't join the conversation", argumentHint: "<question>"),
         SlashCommand(name: "rename", description: "Rename this chat", argumentHint: "<title>"),
@@ -85,7 +100,7 @@ public enum SlashCommands {
     /// command; the first file with a name wins).
     /// Built-ins added in Phase 3: a user's own command of the same name (Claude Code users often have a `review.md`)
     /// keeps working and takes the name; the others can't be replaced.
-    static let yielding: Set<String> = ["diff", "rewind", "review", "escalate"]
+    static let yielding: Set<String> = ["diff", "rewind", "review", "escalate", "check-citations", "research", "goal", "loop", "schedule"]
 
     public static func all(workspace: URL?, home: URL = FileManager.default.homeDirectoryForCurrentUser,
                            builtinSkills: URL? = nil) -> [SlashCommand] {
@@ -94,7 +109,9 @@ public enum SlashCommands {
         var out = builtIns.filter { !taken.contains($0.name) }
         var seen = Set(out.map(\.name))
         for c in custom where seen.insert(c.name).inserted { out.append(c) }
-        for c in Skills.commands(Skills.load(root: workspace, home: home, builtin: builtinSkills)) where seen.insert(c.name).inserted {
+        let plugins = Plugins.enabled(home: home, project: workspace)
+        for c in plugins.flatMap(\.commands) where seen.insert(c.name).inserted { out.append(c) }
+        for c in Skills.commands(Skills.load(root: workspace, home: home, builtin: builtinSkills, plugins: plugins)) where seen.insert(c.name).inserted {
             out.append(c)
         }
         return out
@@ -111,14 +128,29 @@ public enum SlashCommands {
             let relative = url.standardizedFileURL.deletingPathExtension().path.dropFirst(base.count + 1)
             let name = relative.split(separator: "/").joined(separator: ":").lowercased()
             guard parse("/" + name)?.name == name else { continue }
-            let (meta, template) = frontMatter(String(decoding: data, as: UTF8.self))
-            let firstLine = template.split(separator: "\n").first.map(String.init) ?? ""
-            out.append(SlashCommand(name: name,
-                                    description: meta["description"] ?? String(firstLine.prefix(80)),
-                                    argumentHint: meta["argument-hint"] ?? "",
-                                    kind: .custom(template: template, source: url)))
+            out.append(custom(name: name, text: String(decoding: data, as: UTF8.self), source: url))
         }
         return out.sorted { $0.name < $1.name }
+    }
+
+    /// A command from a Markdown file's text: front matter `description`, `argument-hint`, and `arguments` (names, in
+    /// order, that the template uses as `$name`; they become `$1`, `$2`…). `substitutions` fills in `${NAME}` (a
+    /// plugin's root and the like). `description` and `argumentHint` replace the front matter's (a plugin's manifest).
+    static func custom(name: String, text: String, source: URL, substitutions: [String: String] = [:],
+                       description: String? = nil, argumentHint: String? = nil) -> SlashCommand {
+        let (meta, body) = frontMatter(text)
+        var template = Plugins.substitute(body, substitutions)
+        let names = (meta["arguments"] ?? "").replacingOccurrences(of: "[", with: " ").replacingOccurrences(of: "]", with: " ")
+            .split { $0.isWhitespace || $0 == "," || $0 == "-" }.map { Skills.unquote(String($0)) }.filter { !$0.isEmpty }
+        for (i, n) in names.enumerated().prefix(9) {
+            // `$name` as a whole word, not `$names` or `${name}`.
+            template = template.replacingOccurrences(of: "\\$\(NSRegularExpression.escapedPattern(for: n))(?![A-Za-z0-9_])",
+                                                     with: "\\$\(i + 1)", options: .regularExpression)
+        }
+        let firstLine = template.split(separator: "\n").first.map(String.init) ?? ""
+        return SlashCommand(name: name, description: description ?? meta["description"].map(Skills.unquote) ?? String(firstLine.prefix(80)),
+                            argumentHint: argumentHint ?? meta["argument-hint"].map(Skills.unquote) ?? "",
+                            kind: .custom(template: template, source: source))
     }
 
     /// `---` front matter as simple `key: value` lines, and the text after it.

@@ -76,7 +76,8 @@ enum AnthropicWire {
             "model": .string(r.model),
             "stream": true,
             "max_tokens": .number(Double(r.maxTokens)),
-            "messages": .array(encodeMessages(Array(rest), model: r.model, images: r.sendImages)),
+            "messages": .array(encodeMessages(Array(rest), model: r.model, images: r.sendImages,
+                                                   mark: r.oneOff ? nil : r.cacheMark, control: control)),
         ]
         // Caches the longest prefix the request shares with the last one: the system prompt, tools, and history. A
         // one-off request doesn't write its own tail (a write costs 1.25× or 2× the input price; nothing reads it
@@ -150,13 +151,17 @@ enum AnthropicWire {
     /// Messages as content blocks: tool results become `tool_result` blocks in a user message, consecutive messages of
     /// one role merge (all of a reply's results must arrive in one message), and the list starts and ends with a user
     /// message (the newest models take no prefilled reply).
-    static func encodeMessages(_ messages: [ChatMessage], model: String, images: Bool) -> [JSONValue] {
+    /// `mark`: a breakpoint (`control`) on the last block of the first `mark` messages (`ChatRequest.cacheMark`).
+    static func encodeMessages(_ messages: [ChatMessage], model: String, images: Bool, mark: Int? = nil,
+                               control: JSONValue = ["type": "ephemeral"]) -> [JSONValue] {
         var turns: [(role: String, blocks: [JSONValue])] = []
         func add(_ role: String, _ blocks: [JSONValue]) {
             guard !blocks.isEmpty else { return }
             if turns.last?.role == role { turns[turns.count - 1].blocks += blocks } else { turns.append((role, blocks)) }
         }
-        for m in messages {
+        var marked: (turn: Int, block: Int)?
+        for (i, m) in messages.enumerated() {
+            defer { if i + 1 == mark, let last = turns.last { marked = (turns.count - 1, last.blocks.count - 1) } }
             switch m.role {
             case .system:
                 add("user", [text("[System] " + m.content)])
@@ -188,7 +193,16 @@ enum AnthropicWire {
                 add("assistant", assistantBlocks(m, model: model))
             }
         }
-        if turns.first?.role == "assistant" { turns.insert(("user", [text("(The conversation continues.)")]), at: 0) }
+        if turns.first?.role == "assistant" {
+            turns.insert(("user", [text("(The conversation continues.)")]), at: 0)
+            marked = marked.map { ($0.turn + 1, $0.block) }
+        }
+        // Not on thinking: it can't carry a breakpoint. A mark short of the end only; the end has the automatic one.
+        if let (t, b) = marked, t < turns.count - 1 || b < turns[t].blocks.count - 1,
+           case .object(var block) = turns[t].blocks[b], !["thinking", "redacted_thinking"].contains(type(.object(block)) ?? "") {
+            block["cache_control"] = control
+            turns[t].blocks[b] = .object(block)
+        }
         // A paused reply (pause_turn) goes back as the last message, so the server continues it.
         if turns.last?.role == "assistant", messages.last?.meta?.paused != true { turns.append(("user", [text("Continue.")])) }
         return turns.map { ["role": .string($0.role), "content": .array($0.blocks)] }

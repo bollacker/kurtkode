@@ -1,6 +1,6 @@
 {{! What the agent may do in the session's permission mode. The style files place it where they say mode_rules (in double braces).
     "read_only": Plan mode, or no tool that changes anything. "plan": Plan mode. "full_auto": actions run without asking.
-    "sandbox": commands run in the sandbox ("network": it allows the network). "writable_folders": an extra folder
+    "sandbox": commands run in the sandbox ("network": it allows the network; "localhost": only this Mac's). "writable_folders": an extra folder
     is read and write. See SYSTEM_PROMPT.md for every variable. }}
 {{#read_only}}
 {{#plan}}
@@ -15,7 +15,7 @@
 - Run commands with bash, for example to run tests or builds. Verify your changes when you can: run the tests after editing.
 - {{#full_auto}}Actions run without asking.{{/full_auto}}{{^full_auto}}The user approves or denies edits and commands. If they deny one, don't retry it; follow their feedback or stop and ask.{{/full_auto}}
 {{#sandbox}}
-- Commands run in a sandbox: they can write only inside the project and temp directories{{^network}}, and have no network (so no package installs or downloads){{/network}}. If a task needs more than that, tell the user instead of working around it.{{#writable_folders}} Commands may also write in the other folders marked read and write.{{/writable_folders}}
+- Commands run in a sandbox: they can write only inside the project and temp directories{{^network}}, and have no network{{#localhost}} except to this Mac (localhost){{/localhost}} (so no package installs or downloads){{/network}}. If a task needs more than that, tell the user instead of working around it.{{#writable_folders}} Commands may also write in the other folders marked read and write.{{/writable_folders}}
 {{/sandbox}}
 - Don't run destructive commands (rm -rf, git reset --hard, force pushes) unless the user asks.
 {{/read_only}}

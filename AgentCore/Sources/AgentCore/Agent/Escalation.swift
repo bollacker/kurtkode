@@ -58,7 +58,8 @@ public enum Escalation {
     /// files (a run asked only to run the tests and report ends on a failing check and is fine), it left todos
     /// unfinished. A cost limit, a stop by the user or a denial isn't the model's failure. When kurtkode ran the
     /// project's own tests after the run (11b), their result replaces the model's last check: it is the stronger signal
-    /// (P2b: right on 12 of 12, against 77% precision). A subagent task's check that fails when run again is a reason too.
+    /// (P2b: right on 12 of 12, against 77% precision). A subagent task's check that fails when run again is a reason too,
+    /// and so is a check after edits (`EditChecks`) whose last run failed: the project's own command, not the model's.
     public static func reasons(_ run: AgentRunRecord) -> [String] {
         var r: [String] = []
         // A stopped turn counts only when the model looped; a server error or the wall clock isn't its failure.
@@ -78,6 +79,7 @@ public enum Escalation {
                 r.append(c.timedOut == true ? "its last check timed out: \(c.command)" : "its last check failed (exit \(c.exitCode.map(String.init) ?? "?")): \(c.command)")
             }
             for c in s.failedRechecks ?? [] { r.append("a delegated task's check fails after the run: \(c)") }
+            for c in s.failedEditChecks ?? [] { r.append("a check after its edits still fails: \(c)") }
             if !s.unfinishedTodos.isEmpty { r.append("it left \(s.unfinishedTodos.count) todo\(s.unfinishedTodos.count == 1 ? "" : "s") unfinished") }
             if gaveUp(run, signals: s) { r.append("it changed no files, though the request asked for a change") }
         }

@@ -56,6 +56,9 @@ struct ChatView: View {
             if let pending = controller.pendingProjectHooks {
                 HookApprovalBanner(controller: controller, config: pending)
             }
+            ForEach(controller.pendingPlugins) { p in
+                PluginApprovalBanner(controller: controller, plugin: p)
+            }
             if let pending = controller.pendingProjectRules {
                 RulesApprovalBanner(controller: controller, rules: pending.rules)
             }
@@ -66,7 +69,7 @@ struct ChatView: View {
                 BlockerBanner(controller: controller, message: blocker)
             } else if let notice = controller.switchNotice, !controller.isGenerating {
                 Label(notice, systemImage: "arrow.left.arrow.right")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16).padding(.vertical, 6)
                     .background(.quaternary.opacity(0.3))
@@ -75,6 +78,7 @@ struct ChatView: View {
             ComposerBar(controller: controller, findOpen: findOpen)
         }
         .focusedSceneValue(\.findInChat, openFind)
+        .focusedSceneValue(\.copyConversation, copyConversation)
         .navigationTitle(controller.session.displayTitle)
         .inspector(isPresented: $showInspector) {
             InspectorView(controller: controller)
@@ -101,6 +105,14 @@ struct ChatView: View {
         } message: { Text(rewindError ?? "") }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                // First, so a narrow window's overflow takes other items before it.
+                if let status = controller.repeatStatus, let short = controller.repeatShort {
+                    Menu {
+                        Text(status)
+                        Button("Stop", role: .destructive) { controller.stopRepeating() }
+                    } label: { Label(short, systemImage: "repeat").labelStyle(.titleAndIcon).font(.caption) }
+                        .help(status)
+                }
                 if let ws = controller.workspace {
                     FoldersButton(controller: controller, workspace: ws)
                     PermissionModePicker(controller: controller)
@@ -120,10 +132,21 @@ struct ChatView: View {
                 Button { openWindow(id: "models") } label: { MemoryGauge(memory: app.memory) }
                     .buttonStyle(.plain)
                 ModelPicker(controller: controller)
+                if controller.endpoint?.kind == .chatgpt { ChatGPTPlanBadge() }
                 Button { showInspector.toggle() } label: { Label("Inspector", systemImage: "sidebar.right") }
                     .keyboardShortcut("i", modifiers: [.command, .option])
                     .help("Todos, changed files, and context (⌥⌘I)")
             }
+        }
+    }
+
+    /// Chat → Copy Conversation: the chat as Markdown (`SessionExport.markdown`), tool results shortened.
+    private var copyConversation: (@MainActor () -> Void)? {
+        guard !controller.session.messages.isEmpty else { return nil }
+        let controller = controller
+        return {
+            Pasteboard.copy(SessionExport.markdown(controller.session))
+            controller.notice = "Copied the conversation as Markdown."
         }
     }
 
@@ -329,7 +352,7 @@ struct ChatView: View {
                     }
                 }
                 if let notice = controller.notice {
-                    Label(notice, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+                    Label(notice, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 }
                 if let snap = controller.streaming {
                     StreamingMessageView(snapshot: snap, startedAt: controller.streamStartedAt ?? Date(),
@@ -798,6 +821,12 @@ struct ComposerBar: View {
                 .accessibilityLabel("Attach Images")
                 .help(controller.acceptsImages ? "Attach images (or paste or drop them)"
                                                : "Attach images (\(shortName) can't see images)")
+            Button {
+                NotificationCenter.default.post(name: ComposerTextView.dictate, object: NSApp.keyWindow)
+            } label: { Image(systemName: "mic").font(.title3) }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Dictate")
+                .help("Dictate a message (macOS dictation; its shortcut in System Settings → Keyboard works too)")
             ComposerTextView(text: $controller.draft,
                              placeholder: controller.isGenerating
                                 ? "Add a message: it goes to \(shortName) at its next step"
@@ -1012,7 +1041,7 @@ struct SuggestionList: View {
                 }
                 Spacer(minLength: 12)
                 Text(c.description).font(.callout).foregroundStyle(.secondary).lineLimit(1)
-                if !c.isBuiltIn { Text("custom").font(.caption2).foregroundStyle(.tertiary) }
+                if let origin = c.origin { Text(origin).font(.caption2).foregroundStyle(.tertiary) }
             }
         case .path(let p):
             HStack(spacing: 8) {
@@ -1185,8 +1214,33 @@ struct RulesApprovalBanner: View {
     }
 }
 
-/// Asks about the hooks in a project's .kurtkode/settings.json: commands from the repository that would run
+/// Asks about the hooks and checks in a project's .kurtkode/settings.json: commands from the repository that would run
 /// at points in the agent's work, so they need a yes once (again whenever they change).
+/// A plugin that's on but whose hooks and MCP servers wait for approval (U8).
+struct PluginApprovalBanner: View {
+    let controller: ChatController
+    let plugin: Plugin
+    @State private var dismissed = false
+
+    var body: some View {
+        if !dismissed {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("The plugin \(plugin.name) has hooks or MCP servers that would run on your Mac as you, outside the sandbox. "
+                      + "Until you allow them, only its skills, commands and agents load.", systemImage: "shippingbox")
+                    .font(.callout)
+                ForEach(plugin.approvalLines, id: \.self) { Text($0).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled) }
+                HStack {
+                    Spacer()
+                    Button("Not Now") { dismissed = true }
+                    Button("Allow") { controller.approvePlugin(plugin) }
+                }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 8)
+            .background(.orange.opacity(0.08))
+        }
+    }
+}
+
 struct HookApprovalBanner: View {
     let controller: ChatController
     let config: HookConfig
@@ -1195,14 +1249,15 @@ struct HookApprovalBanner: View {
     var body: some View {
         if !dismissed {
             VStack(alignment: .leading, spacing: 6) {
-                Label("This project's .kurtkode/settings.json has hooks: commands that would run on your Mac, outside the "
-                      + "sandbox, as the agent works. Allow them only if you trust this project.", systemImage: "link")
+                Label(config.approvalText + " Allow them only if you trust this project.", systemImage: "link")
                     .font(.callout)
                 ForEach(config.commands, id: \.self) { Text($0).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled) }
                 HStack {
                     Spacer()
                     Button("Not Now") { dismissed = true }
-                    Button("Allow Hooks") { controller.approveProjectHooks() }
+                    Button(config.hasHooks && config.hasChecks ? "Allow Hooks and Checks" : config.hasChecks ? "Allow Checks" : "Allow Hooks") {
+                        controller.approveProjectHooks()
+                    }
                 }
             }
             .padding(.horizontal, 16).padding(.vertical, 8)

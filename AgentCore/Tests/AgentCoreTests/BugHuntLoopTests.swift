@@ -93,10 +93,10 @@ private func requestMessages(_ body: Data) throws -> [(role: String, content: St
         let runner = AgentDefinition(name: "runner", description: "Runs commands.", instructions: "Run the command you're given.",
                                      tools: ["bash"])
         let (client, _) = MockServer.client(.init(turns: [
-            SSE.toolCall("call_1", "task", #"{"description":"Run it","prompt":"Run echo hi","agent":"runner"}"#),   // main
-            SSE.toolCall("call_s1", "bash", #"{"command":"echo hi"}"#),                                           // subagent
-            SSE.content("It printed hi."),                                                                        // subagent
-            SSE.toolCall("call_2", "bash", #"{"command":"echo hi"}"#),                                            // main, the same command
+            SSE.toolCall("call_1", "task", #"{"description":"Run it","prompt":"Run touch hi","agent":"runner"}"#),  // main
+            SSE.toolCall("call_s1", "bash", #"{"command":"touch hi"}"#),     // subagent (not read-only, so it asks: U0)
+            SSE.content("It made hi."),                                                                           // subagent
+            SSE.toolCall("call_2", "bash", #"{"command":"touch hi"}"#),                                           // main, the same command
             SSE.content("Done."),
         ]))
         let events = Events()

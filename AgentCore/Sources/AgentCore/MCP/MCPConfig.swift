@@ -13,9 +13,27 @@ public struct MCPServerConfig: Codable, Sendable, Hashable {
     public var headers: [String: String]?
     /// kurtkode extension: skip this server without deleting it.
     public var disabled: Bool?
+    /// For a remote server's OAuth sign-in (U5), as Claude Code writes it: an app registered with the server's
+    /// authorization server, when that server doesn't let apps register themselves.
+    public var oauth: OAuth?
+
+    public struct OAuth: Codable, Sendable, Hashable {
+        /// The registered app's client id. Its secret, if it has one, is asked for at sign-in and kept in the Keychain.
+        public var clientId: String?
+        /// The loopback port the app's redirect URL names (http://127.0.0.1:PORT/callback); otherwise any free one.
+        public var callbackPort: Int?
+        /// Scopes to ask for, space-separated, in place of the ones the server names.
+        public var scopes: String?
+
+        public init(clientId: String? = nil, callbackPort: Int? = nil, scopes: String? = nil) {
+            self.clientId = clientId
+            self.callbackPort = callbackPort
+            self.scopes = scopes
+        }
+    }
 
     public init(command: String? = nil, args: [String]? = nil, env: [String: String]? = nil, type: String? = nil,
-                url: String? = nil, headers: [String: String]? = nil, disabled: Bool? = nil) {
+                url: String? = nil, headers: [String: String]? = nil, disabled: Bool? = nil, oauth: OAuth? = nil) {
         self.command = command
         self.args = args
         self.env = env
@@ -23,6 +41,7 @@ public struct MCPServerConfig: Codable, Sendable, Hashable {
         self.url = url
         self.headers = headers
         self.disabled = disabled
+        self.oauth = oauth
     }
 
     public var isHTTP: Bool { url != nil && (type == nil || type == "http" || type == "streamable-http") }
@@ -52,6 +71,10 @@ public struct MCPServerConfig: Codable, Sendable, Hashable {
         lines += (headers ?? [:]).sorted(by: { $0.key < $1.key }).map { name, value in
             "header \(name): " + (Self.looksSecret(name: name, value: value) ? "(set, value hidden)" : value)
         }
+        if let o = oauth {
+            lines.append("sign-in app: " + ([o.clientId.map { "client id \($0)" }, o.callbackPort.map { "callback port \($0)" },
+                                             o.scopes.map { "scopes \($0)" }].compactMap { $0 }.joined(separator: ", ")))
+        }
         if [command, url].compactMap({ $0 }).contains(where: { $0.contains("${") })
             || (args ?? []).contains(where: { $0.contains("${") }) || (env ?? [:]).values.contains(where: { $0.contains("${") })
             || (headers ?? [:]).values.contains(where: { $0.contains("${") }) {
@@ -77,6 +100,10 @@ public enum MCPScope: String, Sendable, Codable {
     case user
     /// `<project>/.mcp.json`: may come with a cloned repository, so each server needs approval.
     case project
+    /// A plugin's (U8), named `plugin:<plugin>:<server>`: loaded only once the plugin's servers are approved.
+    case plugin
+    /// An editor's (U17): sent with an ACP `session/new`, configured by the user in the editor, so trusted like `.user`.
+    case client
 }
 
 public struct MCPServerEntry: Sendable, Hashable, Identifiable {
@@ -84,6 +111,12 @@ public struct MCPServerEntry: Sendable, Hashable, Identifiable {
     public var config: MCPServerConfig
     public var scope: MCPScope
     public var id: String { "\(scope.rawValue):\(name)" }
+
+    public init(name: String, config: MCPServerConfig, scope: MCPScope) {
+        self.name = name
+        self.config = config
+        self.scope = scope
+    }
 }
 
 public enum MCPConfigFile {
@@ -111,6 +144,11 @@ public enum MCPConfigFile {
                 out.append(MCPServerEntry(name: name, config: scope == .user ? expand(config) : config, scope: scope))
             }
         }
+        for plugin in Plugins.enabled(home: home, project: workspace) where plugin.isApproved {
+            for (name, config) in plugin.servers.sorted(by: { $0.key < $1.key }) where !(config.disabled ?? false) {
+                out.append(MCPServerEntry(name: name, config: config, scope: .plugin))
+            }
+        }
         return out
     }
 
@@ -133,6 +171,10 @@ public enum MCPConfigFile {
         c.env = c.env?.mapValues(x)
         c.url = c.url.map(x)
         c.headers = c.headers?.mapValues(x)
+        if var o = c.oauth {
+            o.clientId = o.clientId.map(x)
+            c.oauth = o
+        }
         return c
     }
 }
@@ -171,12 +213,35 @@ public enum MCPError: Error, LocalizedError, Sendable, Equatable {
     case transport(String)
     case timeout(String)
     case server(code: Int, message: String)
+    /// The server wants a sign-in (401), or more access than the token has (403 insufficient_scope).
+    case unauthorized(Unauthorized)
+
+    public struct Unauthorized: Sendable, Equatable {
+        public var host: String
+        public var status: Int
+        public var challenge: MCPOAuth.Challenge?
+        /// Whether a token went with the refused request.
+        public var sentToken: Bool
+        public var body: String
+
+        public var needsMoreScope: Bool { status == 403 && challenge?.error == "insufficient_scope" }
+    }
 
     public var errorDescription: String? {
         switch self {
         case .config(let s), .transport(let s): s
         case .timeout(let s): "Timed out: \(s)"
         case .server(let code, let message): "MCP error \(code): \(message)"
+        case .unauthorized(let u):
+            if u.needsMoreScope {
+                "\(u.host) needs more access for this (scope \(u.challenge?.scope ?? "?")): sign in again to grant it "
+                    + "(Settings → MCP → Sign In…, or kurtkode mcp login)."
+            } else {
+                "\(u.host) refused the request (HTTP \(u.status))" + (u.sentToken ? ": its token wasn't accepted" : "")
+                    + ". Sign in (Settings → MCP → Sign In…, or kurtkode mcp login), or check the server's token "
+                    + "(Settings → MCP → Set Token…, or an Authorization header in its config)."
+                    + (u.body.isEmpty ? "" : " It said: " + u.body.prefix(300))
+            }
         }
     }
 }
@@ -200,7 +265,7 @@ public enum LoginShell {
         if (try? p.run()) != nil {
             let deadline = DispatchTime.now() + 5
             let done = DispatchSemaphore(value: 0)
-            DispatchQueue.global().async { p.waitUntilExit(); done.signal() }
+            OwnThread.run { p.waitUntilExit(); done.signal() }
             if done.wait(timeout: deadline) == .timedOut { p.terminate() }
             let text = String(decoding: out.fileHandleForReading.availableData, as: UTF8.self)
             if let a = text.range(of: marker), let b = text.range(of: marker, range: a.upperBound..<text.endIndex) {

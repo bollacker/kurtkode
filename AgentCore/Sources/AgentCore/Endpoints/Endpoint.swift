@@ -11,6 +11,9 @@ public struct Endpoint: Codable, Sendable, Hashable, Identifiable {
         case anthropic
         /// Google's Gemini API (`generateContent`), spoken natively so thought signatures round-trip.
         case gemini
+        /// The user's ChatGPT plan (Sign in with ChatGPT; `ChatGPTPlan`): OpenAI's Responses API at api.openai.com,
+        /// paid for by the plan, with an access token instead of a key.
+        case chatgpt
 
         public var displayName: String {
             switch self {
@@ -18,6 +21,7 @@ public struct Endpoint: Codable, Sendable, Hashable, Identifiable {
             case .openai: "OpenAI-compatible"
             case .anthropic: "Anthropic"
             case .gemini: "Google Gemini"
+            case .chatgpt: "ChatGPT plan"
             }
         }
 
@@ -27,6 +31,7 @@ public struct Endpoint: Codable, Sendable, Hashable, Identifiable {
             case .lmstudio, .openai: .openai
             case .anthropic: .anthropic
             case .gemini: .gemini
+            case .chatgpt: .responses
             }
         }
 
@@ -35,7 +40,7 @@ public struct Endpoint: Codable, Sendable, Hashable, Identifiable {
             switch self {
             case .anthropic: ["ANTHROPIC_API_KEY"]
             case .gemini: ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
-            case .lmstudio, .openai: []
+            case .lmstudio, .openai, .chatgpt: []
             }
         }
 
@@ -46,6 +51,12 @@ public struct Endpoint: Codable, Sendable, Hashable, Identifiable {
     public var id: UUID
     public var name: String
     public var kind: Kind
+    /// The wire format this endpoint's requests use: its kind's, except that OpenAI's own API gets the Responses API.
+    /// Its newer models refuse function tools with a reasoning effort on Chat Completions (gpt-6-luna, 2026-11-07).
+    public var api: WireAPI {
+        if kind == .openai, baseURL.host()?.lowercased() == "api.openai.com" { return .responses }
+        return kind.api
+    }
     /// OpenAI base URL including `/v1`, e.g. `http://127.0.0.1:1234/v1`.
     public var baseURL: URL
     /// Whether an API key is stored in the Keychain for this endpoint.
@@ -75,7 +86,7 @@ public struct Endpoint: Codable, Sendable, Hashable, Identifiable {
         try c.encode(name, forKey: .name)
         switch kind {
         case .lmstudio, .openai: try c.encode(kind, forKey: .kind)
-        case .anthropic, .gemini:
+        case .anthropic, .gemini, .chatgpt:
             try c.encode(Kind.openai, forKey: .kind)
             try c.encode(kind.rawValue, forKey: .api)
         }

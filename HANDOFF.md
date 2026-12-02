@@ -1,6 +1,126 @@
 # kurtkode: handoff
 
-**Start here (2026-11-06: prompt caching, branch `caching`, worktree ~/git/kurtkode-caching).**
+**Start here (2026-11-11: usability work; Phase 0, U3a, U2c, Phase 5, U1, CLI wrapping, U2, U6, U7, U5, U0, U16, U13, U18, U8 and U17 done).** USABILITY_RESEARCH.md
+surveys Claude Code, Codex, opencode, Antigravity and others; USABILITY_PLAN.md turns it into items U0–U18. Read the
+plan's "For the session picking this up", then its "Phase 0 results" and "Status".
+- **Where:** built on branch `usability` (worktree `~/git/kurtkode-usability`), merged into local main, not pushed.
+- **The user's decision (2026-11-09):** cost optimization is set aside for now. No paid eval baselines and no cost
+  before-and-after measurements; 0.5's eval and U3a's eval were skipped, so U3b's gate (LSP) stays open.
+- **Phase 0:** ask mode still asks for `ls` and `git status` (U0 proposed, not built); `apply_patch` comes beside
+  `edit_file` for GPT families; hooks in `.claude/settings.json` don't run; the CLI works in Terminal.app and iTerm2
+  but doesn't word-wrap.
+- **U3a, built:** `"checks"` in `.kurtkode/settings.json` runs a command after edits to matching files and sends a
+  failure to the model. See the plan's Status row.
+- **U2c, built:** `/check-citations FILE` (and `kurtkode check-citations`) fetches each cited page, looks for the
+  quote, and has the session's model judge the rest; results go into the report.
+- **Phase 5, built:** U10 Keep on each part of a change and `/diff parts` / `/diff revert N` (and a CRLF diff bug
+  fixed); U11 `/review uncommitted | branch | commit REF`; U12 line comments on plans, and approved plans saved in
+  `.kurtkode/plans/`.
+- **U1, built (2026-11-10):** `web_search` for models without their provider's own search, on Brave's API (the user
+  decided D1: one built-in keyed backend, Brave first). Set up with `kurtkode search brave` or Settings; each search
+  is asked about like a fetch and costs $0.005 in the cost report.
+- **CLI word wrap and tables, built (2026-11-10):** replies, error lines and the composer break between words at the
+  terminal's width; Markdown tables are drawn in columns (narrowed, or as lists, when too wide).
+- **D4 decided (2026-11-10):** a research run has its own spending limit, default $2, and ends at it with a partial
+  report.
+- **U2, built (2026-11-11):** `/research <question>` (and `kurtkode research`): the session's model plans, up to 4
+  built-in `searcher` subagents search and quote, the lead writes `research/<date>-<slug>.md`, and U2c checks its
+  citations. Searches are allowed without asking in that run; the run has its own limit (D4). See the plan's
+  "U2 as built". **D2, D3, D5, D6** are the user's and are not made.
+- **U6, built (2026-11-11):** MCP tools behind two fixed tools, `mcp_search` and `mcp_call`, once their schemas pass
+  5,000 tokens (Settings → MCP, or `kurtkode mcp tools`), so servers coming and going don't change the tool list. A
+  call through `mcp_call` is checked, ruled and approved as the tool itself. Phase 3's spec read is in the plan's "U6
+  as built"; MCP 2026-07-28 drops sessions, which kurtkode doesn't speak yet (TODO.md).
+- **U7, built (2026-11-11):** MCP prompts as `/mcp__server__prompt` commands (arguments in order), and images in MCP
+  results sent to models that see them, as `read_file`'s are. Legacy SSE not built.
+- **U17, built (2026-11-15):** `kurtkode acp [-m …]` is an Agent Client Protocol (v1) agent on stdio for Zed and other
+  editors: streamed replies, tool calls with whole-file diffs, permission requests (allow once, always by kurtkode's
+  rule, reject), plan approval as a mode switch, cancel, modes, slash commands, session list/load/resume, the editor's
+  MCP servers, `KURTKODE_ACP_LOG`. Zed 1.28.1 is installed; its settings point "kurtkode (test)" at this build in the
+  isolated home; Kurt checked it in Zed by hand (edit, allow, reject: fine). See USABILITY_PLAN.md "U17: the spec, as read" and "U17 as built".
+- **U8, built (2026-11-15):** Claude Code plugins: `kurtkode plugin add|list|info|update|remove|enable|disable|approve`
+  and Settings → Plugins; skills, commands, agents, hooks and MCP servers in Claude Code's format and names; hooks and
+  servers only after approval (D3); superpowers works from GitHub. Also hooks from `.claude/settings.json` (0.3).
+  See USABILITY_PLAN.md "U8: the format, as read" and "U8 as built".
+- **U18, built (2026-11-15):** notebooks read and edited as cells through `read_file`/`edit_file`; CLI code colors;
+  optional auto-commit per run (Settings → Generation → Git, `--auto-commit`); a dictation button. On the way, a
+  deadlock fix (43f641f): blocking process work runs on its own threads, not GCD's pool. See USABILITY_PLAN.md
+  "U18 as built".
+- **U13, built (2026-11-15):** the `browser-check` built-in skill (`scripts/browse.py`, headless Chrome over the
+  DevTools pipe, stdlib only) runs in the sandbox; the sandbox lets commands create Unix sockets in their temp folder
+  (never connect there), and a new setting, off by default, allows localhost (Settings → Sandbox,
+  `--sandbox-localhost`). See USABILITY_PLAN.md "U13 as built".
+- **Copying from the chat (2026-11-15, b7e97c8):** Copy always shown on finished replies, Select Text… (the reply as
+  one selectable text), Chat → Copy Conversation (⇧⌘C), notices and notes selectable.
+- **U16, built (2026-11-15):** `/goal` and `/loop` in the app and the CLI (and as a `-p` prompt), each needing a
+  dollar limit (D5), with optional step and time limits over all its runs; `kurtkode schedule …` and `/schedule`
+  write launchd agents that run `kurtkode -p --notify --limit …`; a GitHub Action in `github-action/` for the next
+  public export. See USABILITY_PLAN.md "U16 as built".
+- **U0, built (2026-11-14):** read-only commands run unasked in Ask and Accept Edits, in Plan mode's sandbox and a
+  clean shell (`AgentLoop.authorize`, `readOnlyContext`); setting `readOnlyWithoutAsking` (on), Settings → Sandbox,
+  `--no-readonly-auto`. See USABILITY_PLAN.md "U0 as built".
+- **U5, built (2026-11-11):** OAuth sign-in to remote MCP servers per MCP 2026-07-28 (`MCP/MCPOAuth.swift`):
+  `kurtkode mcp login|logout SERVER`, a startup question in the CLI, Sign In…/Sign Out in Settings → MCP; tokens in the
+  Keychain vault, refreshed before they lapse and after a 401. GitHub's hosted server needs an OAuth app the user
+  registers; Kurt's sign-in with one worked 2026-11-14 (46 tools, `read:user`). `KURTKODE_NO_KEYCHAIN=1` now keeps the vault in memory.
+- The caching entry below is still the state of the code apart from this.
+
+**Start here (2026-11-07: the caching project, finished).** Everything in CACHING_PLAN.md is built, measured and
+merged into local main (not pushed), or measured and declined. **Read CACHING_PLAN.md's "Status" sections, newest
+first**, for what went in and the numbers. The 2026-11-06 caching entry below is history.
+- **Installed:** the app (`/Applications`) and the CLI (`~/.local/bin`) from main 2ac4bf8. Main has moved on since
+  (`411c0db` gold fix, records). `kurtkode-eval` must be rebuilt before a paid run, and the rebuild brings a Keychain
+  dialog.
+- **What shipped, in short:**
+  - the cache-miss ledger (`kurtkode cost cache`);
+  - the TTL policy (an hour for interactive main runs);
+  - one tool list in every mode, with the mode rules as a conversation note;
+  - cache keys and OpenRouter stickiness, fan-out warmup, and no cache writes for one-off calls;
+  - priced switches and resumes;
+  - cost-aware compaction (built, off by default);
+  - the ChatGPT plan backend: Sign in with ChatGPT, Responses API, plan-limit fallback. It stays a hand-picked
+    option (decision 2's eval);
+  - cross-run cache reads for OpenAI models (4.1);
+  - endpoints on api.openai.com speaking the Responses API (Chat Completions refuses tools + reasoning there).
+- **Measured and declined:**
+  - Flex: 0 cache reads in 8 of 8 requests;
+  - fork subagents (4.4): +32% at the same pass rate. Branch `fork-subagents`, worktree `~/git/kurtkode-fork`, is
+    kept unmerged on purpose;
+  - 4.2 and 4.6 don't pay on the data so far.
+- **Eval before and after (Haiku, Go sets):** $0.0296 → $0.0300 a run, 95.8% of input read from cache both times.
+  Unattended runs were already near the ceiling; the savings are in interactive sessions, OpenAI models and the plan.
+- **Keychain:** every secret is in **one item** now (`SecretVault`, 2ac4bf8): one password prompt per run, and per
+  rebuild per program. The 5 old per-key items were copied in and deleted, so builds from before d306742 find no
+  keys. HANDOFF's "Where things live" has the layout.
+- **Endpoints on this Mac:** Openrouter, Anthropic (now has credit), `Google ` (the name ends with a space:
+  `-m "Google :gemini-3.8-flash"`), OpenAI (API key, added 2026-11-07), ChatGPT (Plus plan, signed in), LM Studio.
+- **Gotchas found today:**
+  - `kurtkode-eval --max-cost` counts the OpenRouter key's *total* usage. A long `responsedigger run` on the same
+    account tripped a $2 cap while our requests had cost $0.10.
+  - The CLI is interactive (`auto` gives it the hour cache) only with a terminal on stdin. Use `script -q /dev/null`
+    to test that.
+  - Eval runs send no cache key, except with `--fork-context`.
+  - CFFIXED_USER_HOME doesn't isolate app preferences.
+- **Open, for the user:**
+  - read `kurtkode cost cache` after a week of real use; it decides 4.2;
+  - Q3, whether the plan's meter weighs cached tokens (ChatGPT Settings → Usage);
+  - a fresh public export (same filters, a scan, the user's OK; never push main).
+- **Open, optional:**
+  - 4.5, inline tool additions for late MCP servers on Anthropic's own API (under $1; only matters with MCP servers);
+  - Batch API for eval judging;
+  - a fork test on a long-investigation task, if that case matters.
+
+**Start here (2026-11-06: published).** Kurtkode is public at github.com/bollacker/kurtkode (GPL-3.0). The public
+repository is `~/git/kurtkode-public`, whose history is **one fresh commit** (2d08fb5), not this one.
+- **What the public copy changes:**
+  - leaves out the responsedigger sets (`rd`, `rdh`, `rdw`) and their scripts and prompts, since responsedigger is
+    private;
+  - scrubs `~` and the LAN server's address;
+  - adds `LICENSE`, `THIRD_PARTY_NOTICES.md` and `README.md`.
+- **Never push this repository's `main` to that remote.** Its history contains responsedigger's source. Public
+  updates are fresh exports with the same filters.
+
+**Start here (2026-11-06: prompt caching; superseded by 2026-11-07 above, worktree removed).**
 - **The research:** CACHING_REPORT.md covers what Claude Code and Codex do, each provider's levers, and this Mac's
   Claude Code logs. Its finding is that 98% of prompt tokens are cache reads, and that context size is now the lever.
 - **The plan:** CACHING_PLAN.md.
@@ -526,12 +646,19 @@ outside the app; each new build asks once more for Keychain access (ad-hoc signa
   Unreadable lines are skipped, so new record types are safe for older builds. A user message delivering a
   background report has `subagentReport` (the run id).
 - Preferences: defaults domain `org.mlcommons.kurt.kurtkode` (the CLI reads it too; `RunSettings` holds the run keys).
-- Keychain: endpoint keys (service `org.mlcommons.kurt.kurtkode.endpoint`, account = endpoint UUID); MCP tokens
-  (service `org.mlcommons.kurt.kurtkode.mcp`, account `server@host`).
+- Keychain: one item (service `org.mlcommons.kurt.kurtkode.vault`, account `secrets`, label "kurtkode secrets")
+  holds every secret as JSON, read once per process (`SecretVault`), so a run asks for the password once at most:
+  endpoint keys (by service `org.mlcommons.kurt.kurtkode.endpoint` and the endpoint's UUID), MCP tokens
+  (`org.mlcommons.kurt.kurtkode.mcp`, `server@host`) and the ChatGPT sign-in (`…chatgpt`, the endpoint's UUID).
+  Older builds kept one item per secret under those services; the first run that finds one copies it in and deletes
+  it (done for the user's 5 on 2026-11-07), so builds from before d306742 find no keys. Test processes get a memory
+  vault.
 - User config (none exists yet): `~/.kurtkode/AGENTS.md`, `mcp.json`, `settings.json` (hooks), `commands/`, `agents/`;
   Claude Code's `~/.claude/CLAUDE.md` is read too; project memory in `~/.kurtkode/memory/<project-key>/MEMORY.md` (B6).
 - Project config: `AGENTS.md`/`CLAUDE.md`/`.claude/CLAUDE.md`/`CLAUDE.local.md` (and parent folders' AGENTS.md/CLAUDE.md;
   subfolders' are sent when first touched), `.mcp.json`, `.kurtkode/{settings.json,commands/,agents/}`, `.claude/…`.
+  `.kurtkode/settings.json` holds `hooks`, `checks` (U3a: `{"*.py": "ruff check {file}"}`, run after edits; a
+  project's are approved with its hooks) and `testCommand` (11b).
 - Logs: `log show --last 5m --predicate 'subsystem == "org.mlcommons.kurt.kurtkode"'` (category "hang" for stalls).
 
 ### Command line

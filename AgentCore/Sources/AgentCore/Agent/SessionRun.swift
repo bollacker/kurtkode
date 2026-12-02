@@ -24,10 +24,19 @@ public struct RunSettings: Sendable {
         public static let summaryThinking = "summaryThinking"
         public static let promptCacheHour = "promptCacheHour"      // before the TTL setting: true meant an hour for all
         public static let promptCacheTTL = "promptCacheTTL"
+        public static let compactForCost = "compactForCost"
         public static let runCostLimit = "runCostLimit"
+        public static let researchCostLimit = "researchCostLimit"
         public static let withheldFromRemote = "withheldFromRemote"
         public static let webSearch = "webSearch"
+        public static let searchBackend = "searchBackend"
+        public static let mcpToolMode = "mcpToolMode"
         public static let guardDangerous = "guardDangerous"
+        public static let readOnlyWithoutAsking = "readOnlyWithoutAsking"
+        public static let testsWithoutAsking = "testsWithoutAsking"
+        public static let sandboxedWithoutAsking = "sandboxedWithoutAsking"
+        public static let autoCommit = "autoCommit"
+        public static let autoCommitTrailer = "autoCommitTrailer"
         public static let notify = "notify"
         public static let promptStyle = "promptStyle"
         public static let nativeMaxTokens = "nativeMaxTokens"
@@ -46,6 +55,7 @@ public struct RunSettings: Sendable {
         public static let recordWire = "recordWire"
         public static let sandboxUse = "sandboxUse"
         public static let sandboxNetwork = "sandboxNetwork"
+        public static let sandboxLocalhost = "sandboxLocalhost"
         public static let sandboxWritable = "sandboxWritable"
         public static let snapshots = "snapshots"
         public static let escalationOffers = "escalationOffers"
@@ -70,6 +80,10 @@ public struct RunSettings: Sendable {
     /// price, against 1.25×) and pays off over pauses of 5 to 60 minutes: waiting on the user or an approval. Claude
     /// Code's sessions on this Mac paid 25% less with it than five minutes would have (CACHING_REPORT.md section 1).
     public var promptCacheTTL = PromptCacheTTL.auto
+    /// Compact at a size chosen for cost rather than only the window's 70% (`ContextBudget.costOptimalThreshold`):
+    /// "off" (the default until the long-session experiment says otherwise, CACHING_PLAN.md Phase 2), "auto", or a
+    /// number of tokens.
+    public var compactForCost = "off"
 
     /// Whether a main run's requests, and its subagents', ask for an hour's cache. `interactive`: someone is watching
     /// the run and may pause (the app, the CLI's live screen), not `-p` or piped input.
@@ -88,14 +102,34 @@ public struct RunSettings: Sendable {
     public var promptStyle: PromptStyle?
     /// Ask before destructive commands (git reset --hard, force pushes, deleting outside the project…) in every mode.
     public var guardDangerous = true
+    /// In Ask and Accept Edits, run commands that only read (ls, git status, grep…) without asking, in a sandbox that
+    /// blocks writes and a clean shell, as Plan mode does (U0). On by default.
+    public var readOnlyWithoutAsking = true
+    /// In Ask and Accept Edits, run the project's tests (`TestRunners`) without asking, in the sandbox Full Auto would
+    /// use; only where there is one. On by default.
+    public var testsWithoutAsking = true
+    /// In Ask and Accept Edits, run every command in the sandbox without asking, as Full Auto does (dangerous ones and
+    /// those that reach outside the sandbox still ask: `SandboxedCommands`). Off by default.
+    public var sandboxedWithoutAsking = false
+    /// Commit the files a finished run's edit tools changed (U18); off by default. The trailer's `{model}` is the model.
+    public var autoCommit = false
+    public var autoCommitTrailer = AutoCommit.defaultTrailer
     /// Tell the user when a run ends or waits for them (app: a notification in the background; CLI: the bell).
     public var notify = true
     /// Let Claude and Gemini search the web with their servers' own tools (billed per search); off by default.
     public var webSearch = false
+    /// The search service behind `web_search` for models without their provider's own search (U1): `brave`, or nil
+    /// for none. Not secret: whether the tool is offered is decided without reading the Keychain.
+    public var searchBackend: String?
+    /// How MCP tools reach the model (U6): each by name, or through `mcp_search` and `mcp_call` once their schemas are
+    /// large (`automatic`, the default).
+    public var mcpToolMode = MCPToolMode.automatic
     /// Patterns of files whose contents aren't sent to a third-party model (one per line in Settings); empty: none.
     public var withheldFromRemote = WithheldFiles.defaults
     /// Dollars a run may spend before it pauses (as at the step limit); 0: no limit.
     public var runCostLimit = 2.0
+    /// Dollars a research run may spend (D4), checked instead of `runCostLimit`; 0: no limit of its own.
+    public var researchCostLimit = ResearchRun.defaultLimit
     /// Dollars a session may spend in all; 0: no limit.
     public var sessionCostLimit = 0.0
     /// Dollars all sessions may spend in a day, and one project's sessions; 0: no limit.
@@ -130,6 +164,8 @@ public struct RunSettings: Sendable {
     public var recordWire = true
     public var sandboxUse: SandboxUse = .fullAuto
     public var sandboxNetwork = false
+    /// Sandboxed commands may use TCP on this Mac (dev servers, browser checks; U13); off by default.
+    public var sandboxLocalhost = false
     public var sandboxWritable: [String] = []
     /// Snapshots of the project's files around each main run (C1), so command-made changes show and rewind.
     public var snapshots = true
@@ -161,16 +197,25 @@ public struct RunSettings: Sendable {
         if has(Key.summaryThinking) { summaryThinking = d.bool(forKey: Key.summaryThinking) }
         if let t = d.string(forKey: Key.promptCacheTTL).flatMap(PromptCacheTTL.init(rawValue:)) { promptCacheTTL = t }
         else if d.bool(forKey: Key.promptCacheHour) { promptCacheTTL = .hour }
+        if let c = d.string(forKey: Key.compactForCost) { compactForCost = c }
         if has(Key.nativeMaxTokens) { nativeMaxTokens = d.integer(forKey: Key.nativeMaxTokens) }
         if has(Key.nativeWallClockSeconds) { nativeWallClock = d.double(forKey: Key.nativeWallClockSeconds) }
         webSearch = d.bool(forKey: Key.webSearch)
+        searchBackend = d.string(forKey: Key.searchBackend).flatMap { $0.isEmpty ? nil : $0 }
+        mcpToolMode = d.string(forKey: Key.mcpToolMode).flatMap(MCPToolMode.init(rawValue:)) ?? .automatic
         if has(Key.guardDangerous) { guardDangerous = d.bool(forKey: Key.guardDangerous) }
+        if has(Key.readOnlyWithoutAsking) { readOnlyWithoutAsking = d.bool(forKey: Key.readOnlyWithoutAsking) }
+        if has(Key.testsWithoutAsking) { testsWithoutAsking = d.bool(forKey: Key.testsWithoutAsking) }
+        sandboxedWithoutAsking = d.bool(forKey: Key.sandboxedWithoutAsking)
+        autoCommit = d.bool(forKey: Key.autoCommit)
+        if let t = d.string(forKey: Key.autoCommitTrailer) { autoCommitTrailer = t }
         if has(Key.notify) { notify = d.bool(forKey: Key.notify) }
         promptStyle = d.string(forKey: Key.promptStyle).flatMap(PromptStyle.init(rawValue:))
         if let w = d.string(forKey: Key.withheldFromRemote) {
             withheldFromRemote = w.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         }
         if has(Key.runCostLimit) { runCostLimit = max(0, d.double(forKey: Key.runCostLimit)) }
+        if has(Key.researchCostLimit) { researchCostLimit = max(0, d.double(forKey: Key.researchCostLimit)) }
         if has(Key.sessionCostLimit) { sessionCostLimit = max(0, d.double(forKey: Key.sessionCostLimit)) }
         if has(Key.dailyCostLimit) { dailyCostLimit = max(0, d.double(forKey: Key.dailyCostLimit)) }
         if has(Key.projectCostLimit) { projectCostLimit = max(0, d.double(forKey: Key.projectCostLimit)) }
@@ -187,6 +232,7 @@ public struct RunSettings: Sendable {
         if has(Key.recordWire) { recordWire = d.bool(forKey: Key.recordWire) }
         sandboxUse = d.string(forKey: Key.sandboxUse).flatMap(SandboxUse.init(rawValue:)) ?? .fullAuto
         sandboxNetwork = d.bool(forKey: Key.sandboxNetwork)
+        sandboxLocalhost = d.bool(forKey: Key.sandboxLocalhost)
         sandboxWritable = (d.string(forKey: Key.sandboxWritable) ?? "").split(separator: "\n")
             .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         if has(Key.snapshots) { snapshots = d.bool(forKey: Key.snapshots) }
@@ -198,7 +244,8 @@ public struct RunSettings: Sendable {
 
     /// The sandbox for a run in `mode` (nil: none), as Settings says or as `use` overrides it.
     public func sandbox(for mode: PermissionMode, use: SandboxUse? = nil) -> SandboxPolicy? {
-        (use ?? sandboxUse).policy(for: mode, SandboxPolicy(allowNetwork: sandboxNetwork, extraWritable: sandboxWritable))
+        (use ?? sandboxUse).policy(for: mode, SandboxPolicy(allowNetwork: sandboxNetwork, extraWritable: sandboxWritable,
+                                                                    allowLocalhost: sandboxLocalhost))
     }
 
     /// Per-turn limits, with the model's own output cap when its profile sets one; `api` picks the native APIs' defaults.
@@ -288,6 +335,8 @@ public final class FrozenSystemPrompt: @unchecked Sendable {
     private var frozen: (key: String, text: String)?
     private var pendingRecord: RecordedPrompt?
     private var pendingNote: String?
+    /// The mode's rules as of the last prompt built, for a note (`takeModeNote`).
+    private var modeRules: String?
 
     public init() {}
 
@@ -295,7 +344,7 @@ public final class FrozenSystemPrompt: @unchecked Sendable {
     /// workspace is a chat's working folder. `recorded`: the session's latest recorded prompt.
     public func text(workspace: Workspace?, tools: [any Tool], mode: PermissionMode, sandbox: SandboxPolicy?,
                      userPrompt: String, addendum: String, isChat: Bool = false, style: PromptStyle = .detailed,
-                     subagents: Bool = false, skills: Bool = false,
+                     subagents: Bool = false, skills: Bool = false, modeInNote: Bool = false,
                      recorded: RecordedPrompt? = nil, now: Date = Date()) async -> String {
         // The folders are part of it: adding one changes what the agent may touch, so the prompt must say so.
         let folders = (workspace?.folders ?? []).map { $0.path + ($0.writable ? ":rw" : ":ro") }.joined(separator: ",")
@@ -305,10 +354,13 @@ public final class FrozenSystemPrompt: @unchecked Sendable {
         builder?.style = style
         builder?.subagents = subagents
         builder?.skills = skills
+        builder?.modeRulesInNote = modeInNote
+        lock.withLock { modeRules = modeInNote ? builder?.modeNote() : nil }
         // Edited templates are part of it too (a hash of them; none when they're the defaults, so keys recorded
         // before templates existed still match). The default style adds nothing, for the same reason.
         let edited = builder.map { $0.templates.fingerprint($0.templateNames) } ?? ""
-        let key = mode.rawValue + "|" + (sandbox?.promptText ?? "") + "|" + addendum + "|" + folders + (isChat ? "|chat" : "")
+        // With the mode's rules in a note, the prompt is the same in every mode and sandbox.
+        let key = (modeInNote ? "modenote" : mode.rawValue + "|" + (sandbox?.promptText ?? "")) + "|" + addendum + "|" + folders + (isChat ? "|chat" : "")
             + (style == .detailed ? "" : "|" + style.rawValue) + (subagents && builder != nil ? "|sub" : "")
             + (skills && builder != nil ? "|skills" : "")
             + (edited.isEmpty ? "" : "|t:" + edited)
@@ -349,6 +401,14 @@ public final class FrozenSystemPrompt: @unchecked Sendable {
     /// The date and git status as they are now, when the reused prompt states older ones (once).
     public func takeNote() -> String? {
         lock.withLock { defer { pendingNote = nil }; return pendingNote }
+    }
+
+    /// The mode's rules as a note, when the conversation's latest mode note says something else (or there is none):
+    /// the first message of a session, and after the mode or sandbox changed.
+    public func takeModeNote(history: [ChatMessage]) -> String? {
+        guard let rules = lock.withLock({ modeRules }) else { return nil }
+        let last = history.last { $0.contextNote == true && $0.content.hasPrefix(SystemPromptBuilder.modeNoteHeading) }
+        return last?.content == rules ? nil : rules
     }
 
     /// Forgets the prompt (a new session).
@@ -418,6 +478,7 @@ public struct SessionRun: Sendable {
         config.providers = profile.providers
         config.reasoningEffort = profile.reasoning
         if profile.offersPatchTool, tools.contains(where: { $0.name == "edit_file" }) { config.tools.append(ApplyPatchTool()) }
+        if let search = WebSearchTool.offered(settings: settings, api: api, tools: tools) { config.tools.append(search) }
         config.maxToolOutputBytes = AgentConfig.toolOutputBytes(contextLimit: contextLimit)
         config.summaryThinking = settings.summaryThinking
         config.delegationAdvice = settings.delegationAdvice
@@ -432,6 +493,9 @@ public struct SessionRun: Sendable {
         config.imagesDirectory = store.imagesDirectory(for: session.header)
         config.permissionRules = permissionRules
         config.guardDangerous = settings.guardDangerous
+        config.readOnlyWithoutAsking = settings.readOnlyWithoutAsking
+        config.testsWithoutAsking = settings.testsWithoutAsking
+        config.sandboxedWithoutAsking = settings.sandboxedWithoutAsking
         // One look for OpenRouter's record of each reply at the run's end, without waiting: records lag by minutes, so
         // waiting up to 10 s (the eval's setting) mostly found nothing; the rest are settled in the background
         // (`CostReconciler`), and reports read the settled entries (the cost audit's improvement 9).
@@ -474,6 +538,21 @@ public struct SessionRun: Sendable {
         self.history = history
     }
 
+    /// Makes this a research run (U2): its own spending limit in place of the run's (D4; the session's, day's and
+    /// project's still apply), and web_search and web_fetch allowed without asking for this run only, since the user
+    /// asked for a web search by starting it. Call it before `countSubagentSpending` and `countDailySpending`.
+    public mutating func research(_ run: ResearchRun) {
+        config.research = run
+        if let m = config.costMeter {
+            config.costMeter = CostMeter(runLimit: run.limit, sessionLimit: m.sessionLimit, sessionBefore: m.sessionBefore,
+                                         dayLimit: m.dayLimit, dayBefore: m.dayBefore, projectLimit: m.projectLimit,
+                                         projectBefore: m.projectBefore)
+        }
+        for rule in [AllowRule.tool(WebSearchTool.toolName), .tool(WebFetchTool.toolName)] where !config.policy.rules.contains(rule) {
+            config.policy.rules.append(rule)
+        }
+    }
+
     /// The skill router's note for this run's request, when `routing` applies to the server and the router picks a
     /// skill (`SkillRouter`); nil otherwise. Call it before adding other notes: it routes the user's latest message.
     /// The question's cost entry goes to `emit` and counts against the run's limit. The caller sends the note after
@@ -499,6 +578,29 @@ public struct SessionRun: Sendable {
         let (day, project) = await Spending.today(store, workspace: workspace)
         config.costMeter = m.with(dayLimit: settings.dailyCostLimit, dayBefore: day, projectLimit: workspace == nil ? nil : settings.projectCostLimit,
                                   projectBefore: project)
+    }
+
+    /// Caps the compaction point for cost (`RunSettings.compactForCost`): a number as given, "auto" from the model's
+    /// prices (`ContextBudget.costOptimalThreshold`), with the system prompt and tools as the fixed part and the
+    /// session's own growth per step where it has some. Local models (unpriced) aren't capped: their cache is free.
+    public mutating func capContextForCost(settings: RunSettings, client: ChatClient, model: String, session: Session,
+                                           fixedTokens: Int, interactive: Bool = true) async {
+        guard var budget = config.context else { return }
+        let setting = settings.compactForCost.lowercased()
+        if let n = Self.tokens(setting) { budget.costCap = n }
+        else if setting == "auto", case .known(let price, _, _) = await PriceLookup.lookup(client: client, model: model) {
+            let growth = CacheLedger.meanGrowth(session.costs) ?? 5_000
+            budget.costCap = ContextBudget.costOptimalThreshold(rates: price.standard, hourCache: settings.cacheHour(interactive: interactive).main,
+                                                                fixed: fixedTokens, growth: growth, limit: budget.limit)
+        } else { return }
+        config.context = budget
+    }
+
+    /// "150k", "150000": a token count; nil otherwise.
+    static func tokens(_ s: String) -> Int? {
+        let t = s.trimmingCharacters(in: .whitespaces).lowercased()
+        guard let n = Double(t.hasSuffix("k") ? String(t.dropLast()) : t), n > 0 else { return nil }
+        return Int(t.hasSuffix("k") ? n * 1000 : n)
     }
 
     /// With a session limit, counts what the session's subagent runs spent too (their records are read from disk).

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum ChatError: Error, Sendable, Equatable, LocalizedError {
@@ -31,6 +32,11 @@ public struct ChatClient: Sendable {
     /// Waits before each retry of a request the server turned away for now (rate limits, overloaded
     /// gateways). The server's Retry-After wins when it gives one, up to a minute.
     public var retryDelays: [TimeInterval] = [2, 5, 10, 20, 30]
+    /// The credential for each request when it isn't a fixed key: the ChatGPT plan's access token, which lasts an
+    /// hour and is refreshed as it lapses (`ChatGPTPlan.accessToken`). Asked for before every request.
+    public var bearer: (@Sendable () async throws -> String)?
+    /// Requests go through the ChatGPT plan's route (Responses API with its limits: `ResponsesWire`).
+    public var chatGPTPlan = false
 
     public init(baseURL: URL, apiKey: String? = nil, api: WireAPI = .openai, session: URLSession = .shared) {
         self.baseURL = baseURL
@@ -42,7 +48,11 @@ public struct ChatClient: Sendable {
     }
 
     public init(endpoint: Endpoint, apiKey: String? = nil, session: URLSession = .shared) {
-        self.init(baseURL: endpoint.baseURL, apiKey: apiKey, api: endpoint.kind.api, session: session)
+        self.init(baseURL: endpoint.baseURL, apiKey: apiKey, api: endpoint.api, session: session)
+        if endpoint.kind == .chatgpt {
+            chatGPTPlan = true
+            bearer = ChatGPTPlan.bearer(for: endpoint.id)
+        }
     }
 
     func urlRequest(path: String, query: [URLQueryItem] = [], body: Data? = nil) -> URLRequest {
@@ -57,7 +67,7 @@ public struct ChatClient: Sendable {
             r.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         }
         switch api {
-        case .openai:
+        case .openai, .responses:
             if let apiKey, !apiKey.isEmpty { r.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
         case .anthropic:
             if let apiKey, !apiKey.isEmpty { r.setValue(apiKey, forHTTPHeaderField: "x-api-key") }
@@ -78,6 +88,7 @@ public struct ChatClient: Sendable {
         case .openai: urlRequest(path: "chat/completions", body: body)
         case .anthropic: urlRequest(path: "messages", body: body)
         case .gemini: urlRequest(path: "models/\(model):streamGenerateContent", query: [URLQueryItem(name: "alt", value: "sse")], body: body)
+        case .responses: urlRequest(path: "responses", body: body)
         }
     }
 
@@ -106,13 +117,44 @@ public struct ChatClient: Sendable {
         return host == "api.openai.com" || host.hasSuffix(".openai.azure.com")
     }
 
+    /// OpenAI's models on OpenAI's API, or through OpenRouter, outside the ChatGPT plan. Their system text and tools
+    /// go out the same on every run, with the changing facts in the first user message, under a cache key taken from
+    /// them instead of the session's id, so the next run reads them. The 4.1 probe (CACHING_PLAN.md) read 3,455 of
+    /// 3,697 tokens across runs with both, and 0 with either alone. Gemini read 0 either way; Claude has its breakpoint.
+    func sharesCacheAcrossRuns(model: String) -> Bool {
+        guard api == .openai || (api == .responses && !chatGPTPlan), let host = baseURL.host()?.lowercased() else { return false }
+        if host == "api.openai.com" || host.hasSuffix(".openai.azure.com") { return true }
+        return host.hasSuffix("openrouter.ai") && model.lowercased().hasPrefix("openai/")
+    }
+
+    /// The cache key for `sharesCacheAcrossRuns`: the model, the first system message (stable by then) and the tools.
+    static func crossRunCacheKey(_ request: ChatRequest) -> String {
+        var h = SHA256()
+        func add(_ s: String) { h.update(data: Data(s.utf8)); h.update(data: Data([0])) }
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        add(request.model)
+        add(request.messages.first { $0.role == .system }?.content ?? "")
+        for d in request.tools {
+            add(d.name); add(d.description)
+            h.update(data: (try? enc.encode(d.parameters)) ?? Data())
+        }
+        return "kk-" + h.finalize().prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+
     /// Encodes a request in this client's wire format.
     public func encode(_ request: ChatRequest) throws -> Data {
-        switch api {
+        var request = request
+        if sharesCacheAcrossRuns(model: request.model) {
+            request.messages = SystemPromptBuilder.movingVolatileToFirstUser(request.messages)
+            if request.cacheKey != nil { request.cacheKey = Self.crossRunCacheKey(request) }
+        }
+        return switch api {
         case .openai: try WireFormat.encodeRequest(request, cacheBreakpoints: usesCacheBreakpoints(model: request.model) && !request.oneOff,
                                                    completionTokens: usesCompletionTokens, routing: cacheRouting)
         case .anthropic: try AnthropicWire.encodeRequest(request)
         case .gemini: try GeminiWire.encodeRequest(request)
+        case .responses: try ResponsesWire.encodeRequest(request, plan: chatGPTPlan)
         }
     }
 
@@ -121,6 +163,7 @@ public struct ChatClient: Sendable {
         case .openai: OpenAIStreamDecoder()
         case .anthropic: AnthropicStreamDecoder(requestedModel: model)
         case .gemini: GeminiStreamDecoder(requestedModel: model)
+        case .responses: ResponsesStreamDecoder(requestedModel: model)
         }
     }
 
@@ -131,23 +174,35 @@ public struct ChatClient: Sendable {
         let body: Data
         do { body = try encode(request) }
         catch { return AsyncThrowingStream { $0.finish(throwing: error) } }
-        return stream(body: body, model: request.model, tap: tap)
+        return stream(body: body, model: request.model, tap: tap, sessionID: request.cacheKey, turnState: request.turnState)
     }
 
     /// Streams one completion for a request body as it is (a replay of a recorded request). `model` is the one the
     /// body asks for (Gemini names it in the URL, not the body).
-    public func stream(body: Data, model: String, tap: WireTap? = nil) -> AsyncThrowingStream<StreamEvent, Error> {
-        let urlRequest = streamRequest(body: body, model: model)
+    /// `sessionID` and `turnState` are for the Responses API (the ChatGPT plan), which keeps a session's cache where its
+    /// `session-id` header says and a turn's requests together by its turn-state token.
+    public func stream(body: Data, model: String, tap: WireTap? = nil, sessionID: String? = nil,
+                       turnState: TurnState? = nil) -> AsyncThrowingStream<StreamEvent, Error> {
+        var prepared = streamRequest(body: body, model: model)
+        if api == .responses {
+            if let sessionID { prepared.setValue(sessionID, forHTTPHeaderField: "session-id") }
+            prepared.setValue(ChatGPTPlan.agentName, forHTTPHeaderField: "originator")
+        }
+        let urlRequest = prepared
         if let url = urlRequest.url { tap?.request(url: url, body: body) }
         let session = session
         let retryDelays = retryDelays
         let api = api
         let apiKey = apiKey
+        let bearer = bearer
 
         return AsyncThrowingStream { continuation in
             let task = Task {
                 var decoder = Self.decoder(api: api, model: model)
                 do {
+                    var urlRequest = urlRequest
+                    if let bearer { urlRequest.setValue("Bearer \(try await bearer())", forHTTPHeaderField: "Authorization") }
+                    if let t = turnState?.value { urlRequest.setValue(t, forHTTPHeaderField: "x-codex-turn-state") }
                     var attempt = 0
                     let host = RateLimits.scope(host: urlRequest.url?.host() ?? "", apiKey: apiKey, model: model)
                     // A used-up rate-limit window (reported on an earlier response): wait for its reset.
@@ -163,6 +218,8 @@ public struct ChatClient: Sendable {
                             while true {
                                 guard let http = response as? HTTPURLResponse else { throw ChatError.badResponse }
                                 tap?.status(http.statusCode)
+                                tap?.responseHeaders(http.allHeaderFields)
+                                if let t = http.value(forHTTPHeaderField: "x-codex-turn-state") { turnState?.received(t) }
                                 await RateLimits.shared.record(host: host, headers: http.allHeaderFields)
                                 if http.statusCode == 200 {
                                     // Anthropic's request id (its support and console find a request by it).
@@ -175,7 +232,7 @@ public struct ChatClient: Sendable {
                                     if data.count > 65_536 { break }
                                 }
                                 tap?.errorBody(String(decoding: data, as: UTF8.self))
-                                guard Self.isTransient(http.statusCode), attempt < retryDelays.count else {
+                                guard Self.isTransient(http.statusCode), !Self.isFinalPlanError(data), attempt < retryDelays.count else {
                                     throw ChatError.http(status: http.statusCode, message: WireFormat.errorMessage(fromBody: data))
                                 }
                                 let wait = Self.retryAfter(http) ?? RateLimits.retryDelay(fromBody: data) ?? retryDelays[attempt]
@@ -272,6 +329,13 @@ public struct ChatClient: Sendable {
     /// Studio it usually means a template error, which fails the same way every time.
     static func isTransient(_ status: Int) -> Bool { [408, 429, 502, 503, 504, 529].contains(status) }
 
+    /// A ChatGPT plan error that sending again won't fix: the plan's limit (a 429 that a retry would only repeat), an
+    /// account or request the plan doesn't allow.
+    static func isFinalPlanError(_ body: Data) -> Bool {
+        let s = String(decoding: body.prefix(4096), as: UTF8.self)
+        return ResponsesWire.finalPlanErrors.contains { s.contains($0) }
+    }
+
     /// An error reported inside a stream that means "not now": the server is overloaded or briefly failing.
     static func isTransient(serverError message: String) -> Bool {
         let m = message.lowercased()
@@ -335,8 +399,11 @@ public struct ChatClient: Sendable {
 
     /// The server's models, with their context lengths where it gives them (Anthropic and Gemini do).
     public func models() async throws -> [ListedModel] {
+        let token = try await bearer?()
         func get(_ query: [URLQueryItem]) async throws -> JSONValue {
-            let (data, response) = try await session.data(for: urlRequest(path: "models", query: query))
+            var r = urlRequest(path: "models", query: query)
+            if let token { r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+            let (data, response) = try await session.data(for: r)
             if let http = response as? HTTPURLResponse, http.statusCode != 200 {
                 throw ChatError.http(status: http.statusCode, message: WireFormat.errorMessage(fromBody: data))
             }
@@ -394,6 +461,19 @@ public struct ChatClient: Sendable {
                 token = NativeWire.string(o["nextPageToken"]).flatMap { $0.isEmpty ? nil : $0 }
             } while token != nil && out.count < 10_000
             return out
+        case .responses:
+            // The plan's catalog for this account: `models` with a slug, a display name and whether it's meant to be
+            // listed; an API key's is the OpenAI list (`data`).
+            let o = try await get([])
+            if case .object(let top) = o, case .array(let list)? = top["models"] {
+                return list.compactMap { m -> ListedModel? in
+                    guard case .object(let m) = m, let slug = NativeWire.string(m["slug"]) ?? NativeWire.string(m["id"]) else { return nil }
+                    if let v = NativeWire.string(m["visibility"]), v != "list" { return nil }
+                    return ListedModel(id: slug, displayName: NativeWire.string(m["display_name"]), contextLength: NativeWire.int(m["context_window"]))
+                }
+            }
+            guard case .object(let top) = o, case .array(let list)? = top["data"] else { throw ChatError.badResponse }
+            return list.compactMap { if case .object(let m) = $0 { ListedModel.openAI(m) } else { nil } }
         }
     }
 

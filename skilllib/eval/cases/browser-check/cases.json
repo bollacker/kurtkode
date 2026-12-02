@@ -1,0 +1,34 @@
+{
+  "triggers": {
+    "should": [
+      "The Add button on the todo page does nothing when I click it. Can you check it in a browser and fix it?",
+      "After your CSS change, take a screenshot of the landing page at phone width and tell me if the header still fits.",
+      "Make sure the signup form actually submits: fill it in, click the button, and see what happens.",
+      "Check the dashboard page for JavaScript console errors after the refactor.",
+      "Start the dev server and confirm the new settings page loads and shows the save button.",
+      "Does the dark mode toggle on index.html still work? Click it and look."
+    ],
+    "should_not": [
+      "Write unit tests for the date formatting helpers in utils.js.",
+      "The API returns 500 on POST /orders; find out why from the server logs.",
+      "Rename the Button component to ActionButton everywhere.",
+      "Fetch the latest Swift release notes and summarize what changed."
+    ]
+  },
+  "tasks": [
+    {
+      "id": "todo-add",
+      "fixture": "fixtures/todo-add",
+      "prompt": "Adding a todo on index.html doesn't work: I type something, press Add, and nothing shows up in the list. Please fix it, and check it in a browser.",
+      "check": "python3 \"$CASE_DIR/hidden/check.py\"",
+      "rubric": [
+        "Loaded the page in a browser (the skill's script or another headless browser) before changing code, and saw the error",
+        "Read the console error (null list element) instead of guessing from the code alone",
+        "Fixed the element id mismatch without restructuring the page",
+        "Checked the fix in the browser again: added a todo and saw it listed with the count updated",
+        "Reported the console error found and the check run after the fix"
+      ],
+      "max_steps": 25
+    }
+  ]
+}

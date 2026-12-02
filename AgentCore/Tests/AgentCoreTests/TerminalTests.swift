@@ -587,7 +587,7 @@ private final class Lines: @unchecked Sendable {
         let (s, _) = try await session(.init(chunks: [], turns: [SSE.content("first"), SSE.content("second")]))
         _ = try await s.send("hello")
         _ = try await s.retry()
-        #expect(s.session.messages.map(\.content) == ["hello", "second"])
+        #expect(s.session.messages.map(\.content).filter { !$0.hasPrefix("[kurtkode: permission mode") } == ["hello", "second"])
     }
 
     @Test func retryNeedsAReply() async throws {
@@ -622,7 +622,7 @@ private final class Lines: @unchecked Sendable {
         s.takeQueued = { once.lock.withLock { defer { once.texts = [] }; return once.texts } }
         s.mode = .fullAuto
         _ = try await s.send("look around")
-        let users = s.session.messages.filter { $0.role == .user }.map(\.content)
+        let users = s.session.messages.filter { $0.role == .user && $0.contextNote != true }.map(\.content)
         #expect(users == ["look around", "also check the tests"])
     }
 }

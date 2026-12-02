@@ -40,6 +40,10 @@ public struct SystemPromptBuilder: Sendable {
     public var subagents = false
     /// The skill tool is offered: the prompt says to check the skills before starting a task (`skills.md`).
     public var skills = false
+    /// The mode's rules go in a note in the conversation (`modeNote`) instead of the prompt, which then says the same
+    /// in every mode: switching modes between turns doesn't change the cached prefix (CACHING_PLAN.md decision 6).
+    /// App and CLI sessions; subagents and the eval keep them in the prompt (their mode doesn't change mid-run).
+    public var modeRulesInNote = false
     public var style: PromptStyle = .detailed
     /// Where the prompt's text comes from (project and user overrides, then the defaults).
     public var templates: PromptTemplates
@@ -81,6 +85,7 @@ public struct SystemPromptBuilder: Sendable {
             "full_auto": flag(mode == .fullAuto),
             "sandbox": flag(sandbox != nil),
             "network": flag(sandbox?.allowNetwork ?? false),
+            "localhost": flag(sandbox?.allowLocalhost ?? false),
             "mode": mode.rawValue,
             "style": resolvedStyle.rawValue,
             "lean": flag(resolvedStyle == .lean),
@@ -95,13 +100,25 @@ public struct SystemPromptBuilder: Sendable {
     public func head() -> String {
         var values = templateValues
         values["intro"] = templates.render("intro", values)
-        values["mode_rules"] = templates.render("mode", values)
+        values["mode_rules"] = modeRulesInNote ? Self.modeNotePointer : templates.render("mode", values)
         if subagents { values["delegation"] = templates.render("delegation", values) }
         if skills { values["skills_note"] = templates.render("skills", values) }
         return templates.render("style-" + resolvedStyle.rawValue, values)
     }
 
     public func build(now: Date = Date()) async -> String { await buildWithFacts(now: now).text }
+
+    /// What the prompt says in place of the mode's rules when they go in a note.
+    static let modeNotePointer = "- The session's permission mode, and what it lets you do, is in the latest "
+        + "[kurtkode: permission mode] note in the conversation."
+    static let modeNoteHeading = "[kurtkode: permission mode"
+
+    /// The mode's rules as a note for the conversation (`modeRulesInNote`).
+    public func modeNote() -> String {
+        modeNoteHeadingLine + "\n" + templates.render("mode", templateValues).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var modeNoteHeadingLine: String { Self.modeNoteHeading + ": \(mode.displayName)]" }
 
     /// The heading of the prompt's last section, which holds what differs from one run to the next: the project root
     /// (each eval run and worktree has its own) and the `facts`. Everything before it is the same for every run with
@@ -116,6 +133,19 @@ public struct SystemPromptBuilder: Sendable {
     public static func splitVolatile(_ text: String) -> (stable: String, volatile: String) {
         guard let r = text.range(of: volatileMarker), r.lowerBound > text.startIndex else { return (text, "") }
         return (String(text[..<r.lowerBound]), String(text[r.lowerBound...]))
+    }
+
+    /// The messages with the system prompt's changing section moved to the start of the first user message, so the
+    /// system text and tools are the same on every run (`ChatClient.sharesCacheAcrossRuns`). Unchanged when there's none.
+    public static func movingVolatileToFirstUser(_ messages: [ChatMessage]) -> [ChatMessage] {
+        guard let s = messages.firstIndex(where: { $0.role == .system }),
+              let u = messages.firstIndex(where: { $0.role == .user }) else { return messages }
+        let (stable, volatile) = splitVolatile(messages[s].content)
+        guard !volatile.isEmpty else { return messages }
+        var out = messages
+        out[s].content = stable
+        out[u].content = String(volatile.drop { $0 == "\n" }) + "\n\n" + out[u].content
+        return out
     }
 
     /// `text` with `extra` added at the end of its stable part (before the changing section, or at the end when there

@@ -366,13 +366,28 @@ extension JudgingTests {
     @Test func theCheckIsAuthorizedLikeAnyCommand() async throws {
         final class Asked: @unchecked Sendable { let lock = NSLock(); var summaries: [String] = [] }
         let asked = Asked()
+        let check = "make check-readme"           // not read-only: read-only commands run unasked in Ask mode (U0)
+        let (events, _) = try await ratingRun(mode: .ask, sideCalls: [
+            SSE.toolCall("v1", "bash", #"{"command":"\#(check)"}"#),
+            SSE.toolCall("r1", "rate_task", #"{"task":"1","verdict":2,"checked":"ran-tests"}"#),
+        ], verify: check, approve: { r in asked.lock.withLock { asked.summaries.append(r.summary) }; return .deny(feedback: nil) })
+        #expect(asked.lock.withLock { asked.summaries }.contains { $0.contains(check) })
+        let rating = try #require(events.judgments.first { $0.judge == .parent })
+        #expect(rating.checkedConfirmed == false)
+    }
+
+    /// A check that only reads runs unasked in Ask mode (U0), in the read-only sandbox, and backs "ran-tests".
+    @Test func aReadOnlyCheckRunsUnaskedInAskMode() async throws {
+        guard SandboxPolicy.isAvailable else { return }
+        final class Asked: @unchecked Sendable { let lock = NSLock(); var n = 0 }
+        let asked = Asked()
         let (events, _) = try await ratingRun(mode: .ask, sideCalls: [
             SSE.toolCall("v1", "bash", #"{"command":"grep -q Demo README.md"}"#),
             SSE.toolCall("r1", "rate_task", #"{"task":"1","verdict":2,"checked":"ran-tests"}"#),
-        ], approve: { r in asked.lock.withLock { asked.summaries.append(r.summary) }; return .deny(feedback: nil) })
-        #expect(asked.lock.withLock { asked.summaries }.contains { $0.contains("grep -q Demo README.md") })
+        ], approve: { _ in asked.lock.withLock { asked.n += 1 }; return .deny(feedback: nil) })
+        #expect(asked.lock.withLock { asked.n } == 0)
         let rating = try #require(events.judgments.first { $0.judge == .parent })
-        #expect(rating.checkedConfirmed == false)
+        #expect(rating.checkedConfirmed == true)
     }
 }
 

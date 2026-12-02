@@ -1,57 +1,37 @@
 import Foundation
-import Security
 
-/// API keys, one generic-password item per endpoint in the login keychain.
+/// API keys and other secrets, by service and account, kept together in one Keychain item (`SecretVault`) so a run
+/// asks for the login password once at most.
 public struct KeychainStore: Sendable {
     public let service: String
+    let vault: SecretVault
 
-    public init(service: String = "org.mlcommons.kurt.kurtkode.endpoint") {
+    public init(service: String = "org.mlcommons.kurt.kurtkode.endpoint", vault: SecretVault = .shared) {
         self.service = service
+        self.vault = vault
     }
 
     public enum KeychainError: Error, Sendable {
         case status(OSStatus)
     }
 
-    private func query(_ account: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: service,
-         kSecAttrAccount as String: account]
-    }
-
     public func apiKey(for endpointID: UUID) -> String? { secret(account: endpointID.uuidString) }
     public func setAPIKey(_ key: String, for endpointID: UUID) throws { try setSecret(key, account: endpointID.uuidString) }
     public func removeAPIKey(for endpointID: UUID) { removeSecret(account: endpointID.uuidString) }
 
-    public func secret(account: String) -> String? {
-        var q = query(account)
-        q[kSecReturnData as String] = true
-        q[kSecMatchLimit as String] = kSecMatchLimitOne
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess, let data = item as? Data else {
-            return nil
-        }
+    /// From memory after the run's first read; `fresh` reads the Keychain again (`SecretVault.secret`).
+    public func secret(account: String, fresh: Bool = false) -> String? {
         // A key pasted with a line break or spaces around it: a header value with a line break is dropped (the
         // server then says the key is missing), so keys are trimmed both ways.
-        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        vault.secret(service: service, account: account, fresh: fresh)?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public func setSecret(_ value: String, account: String) throws {
-        let q = query(account)
-        let data = Data(value.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
-        let status = SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if status == errSecItemNotFound {
-            var add = q
-            add[kSecValueData as String] = data
-            let s = SecItemAdd(add as CFDictionary, nil)
-            guard s == errSecSuccess else { throw KeychainError.status(s) }
-        } else if status != errSecSuccess {
-            throw KeychainError.status(status)
-        }
+        try vault.set(value.trimmingCharacters(in: .whitespacesAndNewlines), service: service, account: account)
     }
 
     public func removeSecret(account: String) {
-        SecItemDelete(query(account) as CFDictionary)
+        try? vault.set(nil, service: service, account: account)
     }
 
     /// Where MCP server tokens are kept: one item per server name and host, so a token set for a server is

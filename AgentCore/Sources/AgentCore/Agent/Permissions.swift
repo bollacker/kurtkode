@@ -43,9 +43,12 @@ public struct AllowRule: Codable, Sendable, Hashable {
     public static func tool(_ name: String) -> AllowRule { AllowRule(kind: .tool, value: name) }
     public static func command(_ prefix: String) -> AllowRule { AllowRule(kind: .commandPrefix, value: prefix) }
     public static func domain(_ host: String) -> AllowRule { AllowRule(kind: .webDomain, value: host) }
+    /// Every `web_fetch`, whatever the site: the one answer a research task needs, instead of one per site.
+    public static let anyWebsite = AllowRule.tool(WebFetchTool.toolName)
 
     public var displayName: String {
         switch kind {
+        case .tool where value == WebFetchTool.toolName: "fetching from any website"
         case .tool: "all \(value) calls"
         case .commandPrefix: "commands starting with \"\(value)\""
         case .webDomain: "fetching from \(value)"
@@ -56,6 +59,8 @@ public struct AllowRule: Codable, Sendable, Hashable {
 public enum ApprovalDecision: Sendable, Equatable {
     case allow
     case allowAlways(AllowRule)
+    /// As `allowAlways`, and saved to a settings file for later sessions (`RuleSaver`).
+    case allowAndSave(AllowRule)
     /// With feedback the run continues and the model sees it; without, the run stops for the user.
     case deny(feedback: String?)
     /// Nobody can answer (kurtkode -p): the call doesn't run, the model gets `message`, and the run goes on. Recorded
@@ -72,16 +77,23 @@ public struct ApprovalRequest: Sendable, Identifiable {
     public let preview: ToolPreview?
     /// Offered as "Always allow …".
     public let suggestedRule: AllowRule?
+    /// A wider "Always allow …" offered beside `suggestedRule`: for a web fetch, any website rather than this one.
+    public let broaderRule: AllowRule?
+    /// Where `suggestedRule` can be saved for later sessions ("this project", "every session"), offered as "Always,
+    /// and save for …"; nil when it can't be.
+    public let saveScope: String?
     /// Why this call is asked about when the mode alone wouldn't ask: a dangerous command, a permission rule, a repeat.
     public let reason: String?
 
     public init(call: ToolCall, summary: String, risk: ToolRisk, preview: ToolPreview?, suggestedRule: AllowRule?,
-                reason: String? = nil) {
+                reason: String? = nil, broaderRule: AllowRule? = nil, saveScope: String? = nil) {
         self.call = call
         self.summary = summary
         self.risk = risk
         self.preview = preview
         self.suggestedRule = suggestedRule
+        self.broaderRule = broaderRule == suggestedRule ? nil : broaderRule
+        self.saveScope = suggestedRule == nil ? nil : saveScope
         self.reason = reason
     }
 }
@@ -124,7 +136,9 @@ public struct PermissionPolicy: Sendable {
     public func offered(_ tools: [any Tool]) -> [any Tool] {
         // Plan mode: the readers, and bash for read-only commands (B1); present_plan only there.
         // (An MCP tool that says it only reads comes too; being the server's word, it still asks.)
-        let kept = mode == .plan ? tools.filter { $0.risk == .read || $0.name == "bash" || ($0 as? MCPTool)?.readOnly == true }
+        // So does mcp_call when a deferred tool says so; the call is checked as that tool (`modeRefusal`).
+        let kept = mode == .plan ? tools.filter { $0.risk == .read || $0.name == "bash" || ($0 as? MCPTool)?.readOnly == true
+                                                   || ($0 as? MCPCallTool)?.catalog.hasReadOnly == true }
             : tools.filter { $0.name != "present_plan" }
         // bash_output and kill_shell go with bash.
         if kept.contains(where: { $0.name == "bash" }) { return kept }
@@ -160,21 +174,40 @@ public struct PermissionPolicy: Sendable {
         }
     }
 
-    /// A session's "always allow" covers this web fetch: the sandbox's network setting needn't ask again.
+    /// A session's "always allow" covers this web fetch (its site, or any website): the sandbox's network setting
+    /// needn't ask again. A research run's own allowance is the any-website rule, so it used to ask anyway.
     func allowsDomain(_ tool: any Tool, _ args: ToolArguments) -> Bool {
-        rules.contains { $0.kind == .webDomain && matches($0, tool: tool, args: args) }
+        tool.name == WebFetchTool.toolName && rules.contains(.anyWebsite)
+            || rules.contains { $0.kind == .webDomain && matches($0, tool: tool, args: args) }
+    }
+
+    /// The site a fetch's "always allow" offers: the host without a leading `www.`, so `www.example.com` and
+    /// `docs.example.com` are one answer. A host that is only `www.` and one label is offered as it is.
+    public static func site(_ host: String) -> String {
+        let rest = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        return rest.contains(".") ? rest : host
+    }
+
+    /// The wider rule offered beside `suggestedRule`, or nil: any website, for a web fetch.
+    public static func broaderRule(_ tool: any Tool, _ args: ToolArguments) -> AllowRule? {
+        tool.name == WebFetchTool.toolName ? .anyWebsite : nil
     }
 
     /// Characters that let one command line do more than its first words say.
     static let compoundMarkers = [";", "&", "|", "`", "$(", ">", "<", "\n"]
 
     /// A prefix rule covers only simple commands: the same leading words, and nothing chained on.
+    /// Safe assignments in front (`SDL_VIDEODRIVER=dummy python3 -m pytest`) are looked past (`SafeEnv`); a rule
+    /// that names them (offered for a line with others in front) still matches as written.
     public static func commandMatches(_ command: String, prefix: String) -> Bool {
         let c = command.trimmingCharacters(in: .whitespaces)
         guard !compoundMarkers.contains(where: { c.contains($0) }) else { return false }
         let words = c.split(separator: " ").map(String.init)
         let want = prefix.split(separator: " ").map(String.init)
-        return !want.isEmpty && words.count >= want.count && Array(words.prefix(want.count)) == want
+        func starts(_ w: [String]) -> Bool { !want.isEmpty && w.count >= want.count && Array(w.prefix(want.count)) == want }
+        if starts(words) { return true }
+        guard let stripped = SafeEnv.strip(words), stripped.count < words.count else { return false }
+        return starts(stripped)
     }
 
     /// A line with nothing that chains, pipes, redirects or substitutes.
@@ -194,7 +227,10 @@ public struct PermissionPolicy: Sendable {
         var matched = false
         for words in commands {
             if ShellSplit.opaqueReason(words) != nil || writesFile(words) { return false }
-            let plain = words.filter { !isRedirection($0) }
+            let words = words.filter { !isRedirection($0) }
+            // `export PATH="$HOME/.local/bin:$PATH"` and `LANG=C` in front change nothing a rule looks at (`SafeEnv`).
+            if SafeEnv.isSafeExport(words) { continue }
+            guard let plain = SafeEnv.strip(words) else { return false }
             if allowed(plain) { matched = true; continue }
             guard passThrough(plain) else { return false }
         }
@@ -253,6 +289,25 @@ public struct PermissionPolicy: Sendable {
     /// Words that fetch and run a package named after them.
     static let launchers: Set<String> = ["npx", "bunx", "uvx", "pipx", "pnpx"]
 
+    /// The one command in a line of several that a rule would be about, as words joined by spaces: the others are
+    /// `cd`, read-only filters (`passThrough`) and safe exports. Nil when there are several, none, an unreadable one, a
+    /// write to a file, or one whose words can't be joined back as they were (a quoted argument with a space in it).
+    static func realCommand(_ line: String) -> String? {
+        let commands = ShellSplit.commands(line)
+        var real: [String]?
+        for words in commands {
+            if ShellSplit.opaqueReason(words) != nil || writesFile(words) { return nil }
+            let words = words.filter { !isRedirection($0) }
+            if SafeEnv.isSafeExport(words) { continue }
+            guard let plain = SafeEnv.strip(words) else { return nil }
+            if passThrough(plain) { continue }
+            guard real == nil else { return nil }
+            real = words
+        }
+        guard let real, !real.isEmpty, !real.contains(where: { $0.contains(" ") || $0.isEmpty }) else { return nil }
+        return real.joined(separator: " ")
+    }
+
     /// The rule offered for "Always allow": the tool for edits, the first word or two for commands (never a bare
     /// wrapper, shell or interpreter, which would allow anything run through it).
     public static func suggestedRule(_ tool: any Tool, _ args: ToolArguments) -> AllowRule? {
@@ -262,10 +317,22 @@ public struct PermissionPolicy: Sendable {
         case .execute:
             // An outside (MCP) tool: allow that one tool, whatever its arguments.
             if tool.name.hasPrefix("mcp__") { return .tool(tool.name) }
-            if tool.name == WebFetchTool.toolName { return WebFetchTool.host(args).map(AllowRule.domain) }
-            guard let command = args.string("command")?.trimmingCharacters(in: .whitespaces),
-                  !compoundMarkers.contains(where: { command.contains($0) }) else { return nil }
-            let words = command.split(separator: " ").map(String.init)
+            if tool.name == WebFetchTool.toolName { return WebFetchTool.host(args).map { .domain(site($0)) } }
+            if tool.name == WebSearchTool.toolName { return .tool(tool.name) }
+            guard var command = args.string("command")?.trimmingCharacters(in: .whitespaces) else { return nil }
+            // A line of several commands (`cd pkg && SDL_VIDEODRIVER=dummy python3 -m pytest -q 2>&1 | tail -20`): the
+            // rule for its one real command, the others being `cd`, read-only filters and safe exports, which
+            // `compoundAllowed` lets through beside it.
+            if compoundMarkers.contains(where: { command.contains($0) }) {
+                guard let real = realCommand(command) else { return nil }
+                command = real
+            }
+            var words = command.split(separator: " ").map(String.init)
+            // Safe assignments in front are looked past by the rule (`commandMatches`), so they aren't part of it.
+            if let first = words.first, ShellSplit.isAssignment(first), let stripped = SafeEnv.strip(words), !stripped.isEmpty {
+                words = stripped
+                command = stripped.joined(separator: " ")
+            }
             guard let first = words.first else { return nil }
             // Wrappers (and assignments) run the command after them: only this command line is offered.
             if ShellSplit.wrappers[first] != nil || ShellSplit.isAssignment(first) || launchers.contains(first) {

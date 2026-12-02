@@ -85,7 +85,7 @@ final class AppModel {
     func price(_ endpointID: UUID, _ model: String) -> PriceList.Price? {
         if let p = catalogs[endpointID]?.entry(model)?.price { return p }
         guard let e = endpoints.first(where: { $0.id == endpointID }), e.kind != .lmstudio else { return nil }
-        return PriceList.price(api: e.kind.api, model: model)
+        return PriceList.price(api: e.api, model: model)
     }
 
     /// The session's controller if it's open, without opening it (which would start its project's MCP servers).
@@ -447,7 +447,8 @@ final class AppModel {
 
     /// The project's MCP tools, once its first load and any starting servers are done (at most 20 s:
     /// a first `npx` run can take longer, and its tools then join the next reply).
-    func mcpTools(for workspace: String) async -> [any Tool] {
+    /// Each by name, or behind mcp_search and mcp_call (U6), with the note listing deferred tools `history` lacks.
+    func mcpTools(for workspace: String, mode: MCPToolMode, history: [ChatMessage]) async -> (tools: [any Tool], note: String?) {
         let workspace = Self.mcpKey(workspace)
         let hub = mcpHub(for: workspace)
         if let load = hubLoads[workspace] {
@@ -459,14 +460,30 @@ final class AppModel {
             }
         }
         await hub.waitForStartup(timeout: 5)
-        return await hub.allTools
+        return await hub.offer(mode: mode, history: history)
     }
 
     var mcpProjects: [String] { hubs.keys.sorted() }
 
+    /// The prompts of a project's running MCP servers, as slash commands (U7); none before its hub has started.
+    func mcpPromptCommands(for workspace: String) -> [SlashCommand] { hubs[Self.mcpKey(workspace)]?.promptCommands ?? [] }
+
     func reloadMCP(_ workspace: String) async { await hubs[Self.mcpKey(workspace)]?.reload() }
     func restartMCP(_ workspace: String, _ name: String) async { await hubs[Self.mcpKey(workspace)]?.restart(name) }
     func approveMCP(_ workspace: String, _ name: String) async throws { try await hubs[Self.mcpKey(workspace)]?.approve(name) }
+
+    /// Signs in to a remote MCP server in the browser (U5); `status` hears the URL to open by hand.
+    func loginMCP(_ workspace: String, _ name: String, clientSecret: String?, status: @escaping @Sendable (String) -> Void) async throws {
+        guard let hub = hubs[Self.mcpKey(workspace)] else { return }
+        try await hub.login(name, clientSecret: clientSecret, status: status, open: { url in
+            DispatchQueue.main.async { BrowserOpener.open(url) }
+        })
+    }
+
+    @discardableResult
+    func logoutMCP(_ workspace: String, _ name: String) async -> String? { await hubs[Self.mcpKey(workspace)]?.logout(name) }
+
+    func isSignedInMCP(_ workspace: String, _ name: String) async -> Bool { await hubs[Self.mcpKey(workspace)]?.isSignedIn(name) ?? false }
 
     // MARK: Sessions
 

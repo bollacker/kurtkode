@@ -7,7 +7,7 @@ struct InspectorView: View {
     @AppStorage("inspectorTab") private var tab = Tab.todos.rawValue
 
     enum Tab: String, CaseIterable {
-        case todos = "Todos", changes = "Changes", agents = "Agents", git = "Git", context = "Context"
+        case todos = "Todos", changes = "Changes", agents = "Agents", git = "Git", report = "Report", context = "Context"
 
         var symbol: String {
             switch self {
@@ -15,6 +15,7 @@ struct InspectorView: View {
             case .changes: "doc.badge.ellipsis"
             case .agents: "person.2"
             case .git: "arrow.triangle.branch"
+            case .report: "doc.text.magnifyingglass"
             case .context: "gauge.with.dots.needle.33percent"
             }
         }
@@ -25,7 +26,7 @@ struct InspectorView: View {
         let _ = BodyTrace.on ? Self._printChanges() : ()
         #endif
         VStack(spacing: 0) {
-            // Five names need about 330 points; a narrower pane clipped the first and last ("odos", "Contex"), so it
+            // Six names need about 400 points; a narrower pane clipped the first and last ("odos", "Contex"), so it
             // gets icons (with the names as tooltips and for VoiceOver) instead.
             ViewThatFits(in: .horizontal) {
                 tabPicker { Text($0.rawValue) }
@@ -44,6 +45,7 @@ struct InspectorView: View {
                     } else {
                         Text("Git needs a project folder.").font(.callout).foregroundStyle(.secondary).padding(12)
                     }
+                case .report: ReportPane(controller: controller)
                 case .context: ContextPane(controller: controller)
                 }
             }
@@ -58,6 +60,34 @@ struct InspectorView: View {
         .pickerStyle(.segmented)
         .labelsHidden()
         .fixedSize()
+    }
+}
+
+/// The latest research report (U2), as Markdown, read from its file.
+struct ReportPane: View {
+    let controller: ChatController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let url = controller.researchReport {
+                HStack {
+                    Text(url.lastPathComponent).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button("Open") { NSWorkspace.shared.open(url) }.controlSize(.small)
+                }
+                let _ = controller.reportVersion
+                if let text = try? String(contentsOf: url, encoding: .utf8) {
+                    MarkdownView(markdown: text)
+                } else {
+                    Text("The report is gone: \(url.path)").font(.callout).foregroundStyle(.secondary)
+                }
+            } else {
+                Text(controller.finishingResearch ? "Checking the report's citations…"
+                     : "No research report yet. /research <question> writes one.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
     }
 }
 

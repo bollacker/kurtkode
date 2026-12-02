@@ -353,7 +353,7 @@ struct PoolEntryEditor: View {
     /// The levels the entry's API takes; a saved level from elsewhere stays listed.
     private var reasoningLevels: [String] {
         let resolved = ModelPool.resolve(draft, endpoints: app.endpoints)
-        var levels = Replay.effortLevels(api: resolved?.endpoint.kind.api ?? .openai, model: resolved?.model ?? draft.model)
+        var levels = Replay.effortLevels(api: resolved?.endpoint.api ?? .openai, model: resolved?.model ?? draft.model)
         if let r = draft.reasoning, !levels.contains(r) { levels.append(r) }
         return levels
     }

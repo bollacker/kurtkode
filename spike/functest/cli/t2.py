@@ -55,7 +55,7 @@ a.send("/status" + ENTER); check("/status", a.wait(r"Mode +Full Auto", where="al
 a.send("/rename Parser work" + ENTER); check("/rename", a.wait(r"Renamed\.", where="all"), a.term.screen())
 a.send("/retry" + ENTER); check("/retry", a.wait(r"retried reply", where="all"), a.term.screen())
 a.gone(r"esc to stop")
-a.send("/export out.md" + ENTER); check("/export", a.wait(r"Saved ", where="all"), a.term.screen())
+a.send("/export out.md" + ENTER); check("/export", a.wait(r"Saved\s", where="all"), a.term.screen())
 check("export written", "retried reply" in open(HERE + "/proj/out.md").read())
 a.send("/resume" + ENTER); check("/resume lists", a.wait(r"Parser work.*this one", where="all"), a.term.screen())
 a.send("/help" + ENTER); check("/help has the new commands", a.wait(r"/status  Show", where="all") and "/exit" in a.term.all())

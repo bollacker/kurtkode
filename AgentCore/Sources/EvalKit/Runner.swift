@@ -25,10 +25,15 @@ public struct ModelTarget: Sendable, Hashable {
     public var subagentPool: SubagentPoolBox?
     /// The model's context length, when known (LM Studio reports it).
     public var contextLength: Int?
+    /// What replaces the start of a run at the context threshold (U14's gate).
+    public var contextStyle = ContextStyle.summary
     /// History shaping and sampling. `ModelProfile.defaults` unless the run says otherwise.
     public var profile: ModelProfile
     /// The model that takes a turn whose tool call the server lost (`--fallback`).
     public var fallback: Fallback?
+    /// A cheaper model that takes some of the run's steps (`--worker`), and which (`--routing`; I8_ROUTING_PLAN.md).
+    public var worker: Fallback?
+    public var routing = StepRouting.off
     /// The system prompt's style (`--prompt-style`); nil: automatic for the endpoint.
     public var promptStyle: PromptStyle?
     /// A folder of prompt templates that override the defaults (`--prompt-dir`); nil: the defaults alone.
@@ -194,14 +199,14 @@ public enum Runner {
         }
         var limits = limits
         // Claude's and Gemini's thinking counts against the output limit, and their turns can run longer.
-        if target.endpoint.kind.api != .openai {
+        if target.endpoint.api != .openai {
             limits.maxTokens = max(limits.maxTokens, 16_384)
             limits.wallClock = max(limits.wallClock, 900)
         }
         if let cap = target.profile.maxOutputTokens { limits.maxTokens = cap }
         var config = AgentConfig(tools: AllTools.all, maxSteps: maxSteps, limits: limits, policy: policy,
                                  approve: approve, shell: ShellState(cwd: workspace.root),
-                                 context: ContextBudget(limit: limit, outputReserve: limits.maxTokens))
+                                 context: ContextBudget(limit: limit, outputReserve: limits.maxTokens, style: target.contextStyle))
         config.maxToolOutputBytes = AgentConfig.toolOutputBytes(contextLimit: limit)
         config.historyShape = target.profile.history
         config.temperature = target.profile.temperature
@@ -219,12 +224,13 @@ public enum Runner {
                                             model: f.model, historyShape: p.history, temperature: p.temperature,
                                             endpointID: f.endpoint.id)
         }
+        config.applyWorker(target, makeClient: makeClient)
         // No personal ~/.kurtkode/AGENTS.md: runs must be comparable across machines.
         var builder = SystemPromptBuilder(workspace: workspace, tools: tools, mode: scenario.mode,
                                           globalInstructions: dir.appending(path: ".none"))
         builder.userFiles = false
         builder.sandbox = config.sandbox
-        builder.style = target.promptStyle ?? .automatic(for: target.endpoint.kind.api)
+        builder.style = target.promptStyle ?? .automatic(for: target.endpoint.api)
         // No personal or project templates either: the defaults, or the run's own folder of them.
         builder.templates = PromptTemplates(overrides: target.promptDir.map { [$0] } ?? [])
         // Subagents run on the same model and are recorded outside the project, so the agent can't see them.
@@ -413,4 +419,15 @@ public final class SubagentPoolBox: @unchecked Sendable, Hashable {
 
     public static func == (a: SubagentPoolBox, b: SubagentPoolBox) -> Bool { a.pool == b.pool }
     public func hash(into h: inout Hasher) { h.combine(pool) }
+}
+
+extension AgentConfig {
+    /// The target's worker and routing policy, with the worker's default profile (`--worker`, `--routing`).
+    mutating func applyWorker(_ target: ModelTarget, makeClient: (ModelTarget) -> ChatClient) {
+        guard let w = target.worker, target.routing != .off else { return }
+        let p = ModelProfile.defaults(endpointID: w.endpoint.id, model: w.model)
+        worker = WorkerModel(client: makeClient(ModelTarget(endpoint: w.endpoint, model: w.model, apiKey: w.apiKey)), model: w.model,
+                             historyShape: p.history, reasoningEffort: p.reasoning, endpointID: w.endpoint.id)
+        routing = target.routing
+    }
 }

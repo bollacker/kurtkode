@@ -24,7 +24,7 @@ private func makeRun(_ ws: Workspace, settings: RunSettings, tools: [any Tool] =
     @Test func theLibraryShipsAndEverySkillLoads() throws {
         let folder = try #require(Skills.builtinFolder)
         let skills = Skills.load(root: nil, home: tempHome(), builtin: folder)
-        #expect(skills.count == 30)
+        #expect(skills.count == 31)
         for name in ["systematic-debugging", "code-review", "fix-flaky-tests", "verify-before-done", "write-skills"] {
             #expect(skills.contains { $0.name == name }, "missing \(name)")
         }
@@ -52,7 +52,7 @@ private func makeRun(_ ws: Workspace, settings: RunSettings, tools: [any Tool] =
         let skills = Skills.load(root: ws.root, home: home, builtin: Skills.builtinFolder)
         let review = try #require(skills.first { $0.name == "code-review" })
         #expect(review.description == "Our own review rules." && review.folder.path.hasPrefix(ws.root.path))
-        #expect(skills.count == 30)
+        #expect(skills.count == 31)
         // /skills says which ones are built in.
         let listing = Skills.listing(root: ws.root, home: home, builtin: Skills.builtinFolder)
         #expect(listing.contains("/systematic-debugging") && listing.contains("(built-in)"))

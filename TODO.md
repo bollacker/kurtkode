@@ -3,6 +3,51 @@
 Agreed with the user but not scheduled. Bigger planned work is in HANDOFF.md ("Next steps") and
 SUBAGENTS_DESIGN.md ("Phases").
 
+## MCP sign-in (U5, 2026-11-11)
+
+- **GitHub (signed in 2026-11-14 with `read:user` only):** a session's `get_me` call worked (through mcp_search and
+  mcp_call, since 46 tools pass the deferral threshold). Not yet checked there: broader scopes, whether GitHub minds the `offline_access` scope kurtkode adds when the config sets no scopes, and
+  refresh with a GitHub App's expiring tokens (an OAuth app's tokens don't expire).
+- Client ID Metadata Documents (the spec's preferred registration) need an https page describing kurtkode; not built.
+- A step-up (403 `insufficient_scope`) waits for the user to sign in again; nothing opens the browser mid-run.
+- (Not U5.) The unit tests' subagent runs without an attempt store use `SubagentSetup.defaultAttemptStore`, in the real
+  ~/Library/Application Support/kurtkode/attempts: the full suite creates and removes attempts there (it's left empty).
+  Give those tests a temporary store.
+- The CLI signs in at startup or with `kurtkode mcp login` (a running session then uses it); there's no in-session
+  command. The app has no banner in the chat for a server that needs a sign-in, only its row in Settings → MCP.
+
+## MCP prompts and images (U7, 2026-11-11)
+
+- Legacy HTTP+SSE servers still get a clear "not supported" status; the plan builds the transport only when a server the
+  user wants needs it.
+- A prompt's text is sent as the user's message; the CLI's transcript shows the command as typed, the app shows the
+  filled-in text. Make them the same (either way) if it confuses.
+- A prompt's messages are joined into one (labelled User/Assistant when the prompt has assistant turns), not replayed
+  as separate turns.
+- Audio results are still described, not sent.
+
+## Deferred MCP tools (U6, 2026-11-11)
+
+- The resource tools (`mcp_list_resources`, `mcp_read_resource`) still join the tool list when a server with resources
+  is running, so a late server with resources is a cache miss even when its tools are deferred. Fold them into
+  mcp_search/mcp_call, or offer them whenever a server is configured.
+- A server's tool list changing mid-session (`notifications/tools/list_changed`) isn't announced in a new note; mcp_search
+  finds the new tools.
+- MCP spec 2026-07-28 (read for Phase 3) drops the `initialize` handshake and sessions: every request carries the
+  protocol version and client capabilities in `_meta`, and change notifications move to `subscriptions/listen`.
+  kurtkode speaks 2025-06-18. Servers will keep answering older clients for a while; supporting the new revision is
+  its own item.
+
+## Research (U2, 2026-11-11)
+
+- **A real Brave key has never been used.** Every test and live run used the stand-in's recorded results. One real
+  run would show whether the searchers' queries and Brave's snippets work as well as the recorded ones.
+- **Searcher quotes from snippets.** qwen3-coder-30b quoted search snippets rather than the fetched page, although
+  the searcher's instructions say a snippet isn't enough. The citation check catches it (quote not found, then
+  judged); a searcher-side check (is the quote in a page this run fetched?) would catch it before the report.
+- **The Report tab shows only the latest report** of the app session, and only from the run that wrote it; reopening
+  the session doesn't bring it back. Listing `research/` there would fix both.
+
 ## Debug window
 
 - **Trace values into subagent runs** (deferred from subagents phase 2, 2026-10-12). "Where did these values come
@@ -62,10 +107,18 @@ SUBAGENTS_DESIGN.md ("Phases").
   so it needs Enter again. Three attempts didn't move it (a poll at the reader's start, `FIONREAD` before raw, mapping the first
   read's newlines); read what actually arrives before trying a fourth.
 
-- **`/goal` and `/loop`**: decide what limits them first. Both keep spending with nobody watching.
+- **Images to unknown endpoints (seen in U13's live check)**: a model behind `--endpoint NAME=URL` (or any endpoint
+  whose model list doesn't say) is assumed to see images (`CLISession.acceptsImages`), so `read_file` on a screenshot
+  sends an image to a text-only model and the turn fails. Ask LM Studio's `/api/v0/models` when the URL is one, or
+  assume no until a profile says yes.
+- **Browser checks and local models (U13)**: qwen3-coder-30b, told by the sandbox note and the skill to ask for
+  localhost, tried 25 other ways to start a server instead. Worth an eval case once evals are back.
+- **`/goal`, `/loop`, schedules (U16, built 2026-11-15)**: left: the app can't list or edit schedules except through
+  `/schedule`; a schedule pins the command-line program's path when it was made (a rebuild elsewhere breaks it);
+  the GitHub Action hasn't run on GitHub's runners.
 - **Ctrl-B**, moving a running command to the background: `BashTool.run` waits on `Subprocess`; it needs to hand the process
   and its output to `BackgroundCommands` while it runs.
-- **MCP**: prompts as slash commands; OAuth login; image results (still a placeholder).
+- **MCP**: OAuth login (U5). Prompts as slash commands and image results were built in U7 (2026-11-11).
 - **`web_fetch`**: a host that changes its address between the check and the connection isn't covered.
 - **MCP**: a server's exit can be noticed before its last stderr is read, so "Stopped." can lack the reason (seen once under
   load, `aServerThatExitsIsMarkedFailedUntilRestarted`; an old race in `MCPClient`, not from this batch).
@@ -83,7 +136,8 @@ SUBAGENTS_DESIGN.md ("Phases").
   while wrapped (the block's rows re-wrap, so a redraw can leave a row behind) need real eyes.
 - **Images**: LM Studio models count as not taking images (the CLI doesn't read its model list for that); Ctrl-V is
   untested with a real clipboard.
-- **Syntax highlighting** in code blocks; tables are left as typed.
+- **Syntax highlighting**: done 2026-11-15 (U18), for the languages in `CodeHighlight`. (Word wrap and tables: done 2026-11-10.)
+- **Dictation button** (U18): never pressed in a test, since it turns on the microphone. Try it once by hand.
 - **A full-screen mode** on the same `Frame`, if the inline block turns out to flicker.
 
 ## App friction (2026-10-30)
@@ -110,3 +164,16 @@ SUBAGENTS_DESIGN.md ("Phases").
 - **Open a changed file at its line** in the user's editor from the Changes tab (needs an editor setting).
 - **Click through** the rewind dialog's three choices and the Changes tab's checkpoint list in the app (built and
   unit-tested; not tried by hand).
+
+## Editors over ACP (U17 left, 2026-11-15)
+
+- The client's `fs/read_text_file` / `fs/write_text_file` (unsaved buffers, edits through the editor) and `terminal/*`.
+- `ask_user` through `elicitation/create`: Zed 1.28.1 advertises form and url elicitation (it isn't offered over ACP now, as in `-p`).
+- The model as a session config option (a select), instead of only `-m`.
+- `session/delete`; protocol v2 once it's stable.
+
+## Plugins (U8 left, 2026-11-15)
+- Marketplaces: `plugin add name@<marketplace repo>`, `plugin marketplace add|list` (relative, `url`, `git-subdir` sources pinned by `sha`).
+- LSP servers (with U3b), output styles, `userConfig`, `bin/` on PATH, monitors, `` !`cmd` `` in commands, http/prompt/agent hooks.
+- Hook events kurtkode lacks: PostToolUseFailure, PermissionRequest, UserPromptExpansion, StopFailure, SessionEnd.
+- Maybe: read the plugins Claude Code itself installed (`~/.claude/plugins` + `enabledPlugins`).

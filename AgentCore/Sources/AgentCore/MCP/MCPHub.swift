@@ -64,6 +64,11 @@ public struct MCPTool: Tool {
 
     /// For a stored call whose server may not be running any more: "server: tool {args}" from the name.
     public static func summary(forCallNamed name: String, arguments: String) -> String? {
+        if name == MCPCallTool.toolName || name == MCPSearchTool.toolName {
+            let args = (try? ToolArguments(json: arguments)) ?? ToolArguments()
+            return name == MCPCallTool.toolName ? MCPCallTool(catalog: MCPCatalog(tools: [])).summary(args)
+                : MCPSearchTool(catalog: MCPCatalog(tools: [])).summary(args)
+        }
         guard name.hasPrefix("mcp__") else { return nil }
         let parts = name.dropFirst(5).components(separatedBy: "__")
         guard parts.count >= 2 else { return nil }
@@ -79,9 +84,41 @@ public struct MCPTool: Tool {
     }
 
     public func run(_ args: ToolArguments, context: ToolContext) async throws -> ToolOutput {
-        let result = try await client.callTool(toolName, arguments: .object(args.values))
-        let (text, truncated) = BashTool.capHeadTail(result.text.isEmpty ? "(no output)" : result.text, maxBytes: context.maxOutputBytes)
-        return ToolOutput(text: result.isError ? "Error from \(server): " + text : text, isError: result.isError, truncated: truncated)
+        let result: MCPClient.CallResult
+        do { result = try await client.callTool(toolName, arguments: .object(args.values)) }
+        catch MCPError.unauthorized(let u) { throw MCPError.transport(MCPHub.signInNote(server, u)) }
+        let (images, notes) = Self.images(result.images, context: context)
+        let body = ([result.text] + notes).filter { !$0.isEmpty }.joined(separator: "\n")
+        let (text, truncated) = BashTool.capHeadTail(body.isEmpty ? "(no output)" : body, maxBytes: context.maxOutputBytes)
+        var out = ToolOutput(text: result.isError ? "Error from \(server): " + text : text, isError: result.isError, truncated: truncated)
+        out.images = images
+        return out
+    }
+
+    /// At most this many images from one call go to the model.
+    static let maxImages = 4
+
+    /// A result's images, saved for the model as `read_file`'s are (they follow the turn's results in a message), and
+    /// a line for each saying where it went, or why it didn't.
+    static func images(_ found: [MCPClient.Image], context: ToolContext) -> ([ImageAttachment], [String]) {
+        var saved: [ImageAttachment] = [], notes: [String] = []
+        for (i, image) in found.enumerated() {
+            guard i < maxImages else {
+                notes.append("[\(found.count - maxImages) more image\(found.count - maxImages == 1 ? "" : "s") not shown: at most \(maxImages) a call.]")
+                break
+            }
+            guard let dir = context.imagesDirectory, context.acceptsImages else {
+                notes.append("[The server returned an image (\(image.mimeType)), and this model can't see images.]")
+                continue
+            }
+            guard let a = try? ImageStore.save(image.data, in: dir) else {
+                notes.append("[The server returned an image (\(image.mimeType)) that couldn't be decoded.]")
+                continue
+            }
+            saved.append(a)
+            notes.append("[An image, \(a.width)×\(a.height): it's in the next message.]")
+        }
+        return (saved, notes)
     }
 }
 
@@ -97,6 +134,9 @@ public actor MCPHub {
         case starting
         case ready
         case failed(String)
+        /// A remote server that wants an OAuth sign-in (U5), or a new one: its token was refused and can't be renewed,
+        /// or it needs more access than the token has.
+        case needsLogin(String)
     }
 
     public struct Status: Sendable, Hashable, Identifiable {
@@ -112,12 +152,18 @@ public actor MCPHub {
     let approvals: MCPApprovals
     private var statuses: [String: Status] = [:]
     private var order: [String] = []
+    /// Servers from outside the config files: an editor's, sent over ACP (U17). Joined after the files' servers, a
+    /// name already taken there skipped; set before `reload`.
+    public private(set) var extra: [MCPServerEntry] = []
+    public func setExtra(_ entries: [MCPServerEntry]) { extra = entries }
     private var clients: [String: MCPClient] = [:]
     /// Bumped by every start and stop of a server, by name: a start that finishes (connecting can take a minute)
     /// after another start, a stop or the server's removal from the config closes its client instead of keeping it.
     private var generations: [String: Int] = [:]
     private var tools: [String: [MCPTool]] = [:]
     private var resourceServers: Set<String> = []
+    private var prompts: [String: [MCPClient.PromptInfo]] = [:]
+    private let promptList = PromptList()
     private var serverInstructions: [String: String] = [:]
     private var configError: String?
     private var changed: (@Sendable () -> Void)?
@@ -125,14 +171,67 @@ public actor MCPHub {
     /// The token for an HTTP server (from the Keychain, by server name and host).
     let token: @Sendable (MCPServerEntry) -> String?
     let httpSession: URLSession
+    /// OAuth sign-ins (U5), by server name and host.
+    public let oauth: MCPOAuth.Store
+    let lockDirectory: URL
 
     public init(workspace: URL?, approvals: MCPApprovals, home: URL = FileManager.default.homeDirectoryForCurrentUser,
-                token: @escaping @Sendable (MCPServerEntry) -> String? = MCPHub.keychainToken, httpSession: URLSession = .shared) {
+                token: @escaping @Sendable (MCPServerEntry) -> String? = MCPHub.keychainToken, httpSession: URLSession = .shared,
+                oauth: MCPOAuth.Store = MCPOAuth.Store(), lockDirectory: URL = ChatGPTPlan.lockDirectory) {
         self.workspace = workspace
         self.approvals = approvals
         self.home = home
         self.token = token
         self.httpSession = httpSession
+        self.oauth = oauth
+        self.lockDirectory = lockDirectory
+    }
+
+    /// What to tell the user when a server refused a request: how to sign in to it by name.
+    static func signInNote(_ server: String, _ u: MCPError.Unauthorized) -> String {
+        let how = "kurtkode mcp login \(server) (or Settings → MCP → Sign In…)"
+        if u.needsMoreScope {
+            return "\(server) needs more access for this (\(u.challenge?.scope.map { "scope \($0)" } ?? "another scope")). Sign in again "
+                + "to grant it: \(how)."
+        }
+        return (u.sentToken ? "\(server) didn't accept its sign-in, and it couldn't be renewed. Sign in again: "
+                            : "\(server) needs you to sign in: ") + how + "."
+    }
+
+    func tokenSource(_ entry: MCPServerEntry) -> MCPOAuth.TokenSource? {
+        guard let url = entry.config.url else { return nil }
+        return MCPOAuth.TokenSource(server: entry.name, url: url, store: oauth, session: httpSession, lockDirectory: lockDirectory)
+    }
+
+    /// Whether a server has a saved OAuth sign-in.
+    public func isSignedIn(_ name: String) -> Bool {
+        guard let entry = statuses[name]?.entry else { return false }
+        return tokenSource(entry)?.signedIn ?? false
+    }
+
+    /// Signs in to a server in the browser (`open`), keeps the credentials, and restarts it. `status` hears the URL.
+    public func login(_ name: String, clientSecret: String? = nil, timeout: TimeInterval = 600,
+                      status: @escaping @Sendable (String) -> Void = { _ in }, open: @escaping @Sendable (URL) -> Void) async throws {
+        guard let entry = statuses[name]?.entry else { throw MCPError.config("No MCP server named \(name).") }
+        guard entry.config.isHTTP, let url = entry.config.url else { throw MCPError.config("\(name) isn't a remote (http) server.") }
+        guard approvals.isApproved(entry, workspace: workspace) else {
+            throw MCPError.config("Approve the project's server \(name) before signing in to it.")
+        }
+        let previous = oauth.load(server: name, url: url)
+        let c = try await MCPOAuth.signIn(server: name, config: entry.config, previous: previous, clientSecret: clientSecret,
+                                          session: httpSession, timeout: timeout, status: status, open: open)
+        try oauth.save(c, server: name, url: url)
+        await restart(name)
+    }
+
+    /// Deletes a server's sign-in (telling its authorization server when it can) and restarts it. A note when the
+    /// authorization server didn't confirm it.
+    @discardableResult
+    public func logout(_ name: String) async -> String? {
+        guard let entry = statuses[name]?.entry, let url = entry.config.url else { return nil }
+        let note = await MCPOAuth.signOut(server: name, url: url, store: oauth, session: httpSession)
+        await restart(name)
+        return note
     }
 
     public static let keychainToken: @Sendable (MCPServerEntry) -> String? = { entry in
@@ -166,6 +265,37 @@ public actor MCPHub {
         return servers.isEmpty ? own : own + [MCPResourceList(servers: servers), MCPResourceRead(servers: servers)]
     }
 
+    /// The tools a run offers (U6): `allTools`, or with the MCP tools behind `mcp_search` and `mcp_call` (`MCPOffer`),
+    /// and the note listing deferred tools the session's history doesn't have yet.
+    public func offer(mode: MCPToolMode, history: [ChatMessage]) -> (tools: [any Tool], note: String?) {
+        let configured = statuses.values.contains { $0.state != .disabled }
+        return MCPOffer.offer(allTools, mode: mode, history: history, configured: configured)
+    }
+
+    /// The running servers' prompts as slash commands (U7), readable without waiting: the command lists are built as
+    /// the user types. A name two prompts clean to goes to the first.
+    public nonisolated var promptCommands: [SlashCommand] { promptList.lock.withLock { promptList.commands } }
+
+    private func publishPrompts() {
+        var seen = Set<String>()
+        let commands = order.flatMap { name in (prompts[name] ?? []).map { MCPPrompts.command(server: name, $0) } }
+            .filter { seen.insert($0.name).inserted }
+        promptList.lock.withLock { promptList.commands = commands }
+    }
+
+    /// A prompt filled in by its server.
+    public func prompt(server: String, name: String, arguments: [String: String]) async throws -> MCPClient.Prompt {
+        guard let client = clients[server] else { throw ToolFailure("the \(server) MCP server isn't running") }
+        return try await client.getPrompt(name, arguments: arguments)
+    }
+
+    private func refreshPrompts(_ name: String) async {
+        guard let client = clients[name], let list = try? await client.listPrompts() else { return }
+        prompts[name] = list
+        publishPrompts()
+        changed?()
+    }
+
     /// What servers want the agent told, by server: their `instructions`.
     public var instructions: [(server: String, text: String)] {
         order.compactMap { name in serverInstructions[name].map { (name, $0) } }
@@ -185,7 +315,8 @@ public actor MCPHub {
     public func reload() async {
         let entries: [MCPServerEntry]
         do {
-            entries = try MCPConfigFile.load(workspace: workspace, home: home)
+            let fromFiles = try MCPConfigFile.load(workspace: workspace, home: home)
+            entries = fromFiles + extra.filter { e in !fromFiles.contains { $0.name == e.name } }
             configError = nil
         } catch {
             configError = error.localizedDescription
@@ -228,17 +359,25 @@ public actor MCPHub {
                 return
             }
             var headers = entry.config.headers ?? [:]
-            // The Keychain token, unless the config sets its own Authorization header.
-            if !headers.keys.contains(where: { $0.lowercased() == "authorization" }), let token = token(entry), !token.isEmpty {
-                headers["Authorization"] = "Bearer \(token)"
+            // The config's own Authorization header wins; then an OAuth sign-in; then the Keychain token.
+            var authorizer: HTTPTransport.Authorizer?, source: MCPOAuth.TokenSource?
+            if !headers.keys.contains(where: { $0.lowercased() == "authorization" }) {
+                if let s = tokenSource(entry), s.signedIn {
+                    source = s
+                    authorizer = { rejected in try await s.token(rejected: rejected) }
+                } else if let token = token(entry), !token.isEmpty {
+                    headers["Authorization"] = "Bearer \(token)"
+                }
             }
             // A token over plain http can be read by anyone on the way, so it goes only to this machine.
-            if url.scheme == "http", !HTTPTransport.isLoopback(url), headers.keys.contains(where: { $0.lowercased() == "authorization" }) {
+            if url.scheme == "http", !HTTPTransport.isLoopback(url),
+               authorizer != nil || headers.keys.contains(where: { $0.lowercased() == "authorization" }) {
                 set(entry, .failed("\(raw) is plain http, and kurtkode won't send this server's token unencrypted to another "
                                    + "machine. Use an https URL (or a server on localhost)."))
                 return
             }
-            transport = HTTPTransport(url: url, headers: headers, session: httpSession)
+            transport = HTTPTransport(url: url, headers: headers, session: httpSession, authorizer: authorizer,
+                                      stepUp: source.map { s -> @Sendable (String?) -> Void in { scope in s.noteStepUp(scope) } })
         } else if let command = entry.config.command, !command.isEmpty {
             transport = StdioTransport(command: command, arguments: entry.config.args ?? [], environment: entry.config.env ?? [:],
                                        cwd: workspace)
@@ -257,6 +396,10 @@ public actor MCPHub {
             clients[entry.name] = client
             tools[entry.name] = list.map { MCPTool(server: entry.name, info: $0, client: client) }
             if info.hasResources { resourceServers.insert(entry.name) }
+            if info.hasPrompts {
+                prompts[entry.name] = (try? await client.listPrompts()) ?? []
+                publishPrompts()
+            }
             serverInstructions[entry.name] = info.instructions.flatMap { $0.isEmpty ? nil : String($0.prefix(4000)) }
             var s = Status(entry: entry, state: .ready)
             s.toolNames = list.map(\.name)
@@ -264,10 +407,15 @@ public actor MCPHub {
             statuses[entry.name] = s
             let name = entry.name
             await client.onToolsChanged { [weak self] in Task { await self?.refreshTools(name) } }
+            await client.onPromptsChanged { [weak self] in Task { await self?.refreshPrompts(name) } }
             await client.onClosed { [weak self, weak client] why in
                 Task { if let client { await self?.serverStopped(name, client, why) } }
             }
             changed?()
+        } catch MCPError.unauthorized(let u) where !(entry.config.headers ?? [:]).keys.contains(where: { $0.lowercased() == "authorization" }) {
+            // Signing in can fix this; a config's own header can't be replaced by one.
+            await client.close()
+            if current() { set(entry, .needsLogin(Self.signInNote(entry.name, u))) }
         } catch {
             await client.close()
             if current() { set(entry, .failed(error.localizedDescription)) }
@@ -289,6 +437,8 @@ public actor MCPHub {
         tools[name] = nil
         resourceServers.remove(name)
         serverInstructions[name] = nil
+        prompts[name] = nil
+        publishPrompts()
         set(entry, .failed("Stopped. \(why)\nRestart it to use its tools again."))
     }
 
@@ -306,6 +456,8 @@ public actor MCPHub {
         tools[name] = nil
         resourceServers.remove(name)
         serverInstructions[name] = nil
+        prompts[name] = nil
+        publishPrompts()
         if let c = clients.removeValue(forKey: name) { await c.close() }
         if forget { statuses[name] = nil }
     }
@@ -381,4 +533,10 @@ struct MCPResourceRead: Tool {
         let (capped, truncated) = BashTool.capHeadTail(text.isEmpty ? "(empty)" : text, maxBytes: context.maxOutputBytes)
         return ToolOutput(text: capped, truncated: truncated)
     }
+}
+
+/// The prompt commands, behind a lock so they can be read without waiting on the hub.
+final class PromptList: @unchecked Sendable {
+    let lock = NSLock()
+    var commands: [SlashCommand] = []
 }

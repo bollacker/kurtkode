@@ -11,7 +11,7 @@ public enum AllTools {
 
     /// A built-in tool by name, including the ones the loop adds when they apply (for labels and icons).
     public static func named(_ name: String) -> (any Tool)? {
-        all.first { $0.name == name } ?? ([SkillTool(skills: []), AskUserTool(), ApplyPatchTool()] + BackgroundTools.all as [any Tool]).first { $0.name == name }
+        all.first { $0.name == name } ?? ([SkillTool(skills: []), AskUserTool(), ApplyPatchTool(), WebSearchTool()] + BackgroundTools.all as [any Tool]).first { $0.name == name }
     }
 }
 
@@ -90,8 +90,14 @@ public struct ReadFileTool: Tool {
         if data.starts(with: Array("%PDF".utf8)) { return try readPDF(data, path: path, args: args, context: context) }
         if let output = try readImage(data, path: path, context: context) { return output }
         if looksBinary(data) { throw ToolFailure("\(path) is a binary file (\(data.count) bytes)") }
-        let text = String(decoding: data, as: UTF8.self)
+        var text = String(decoding: data, as: UTF8.self)
         if text.isEmpty { return ToolOutput(text: "(\(path) is empty)") }
+        // A Jupyter notebook: its cells, which edit_file edits too (U18), in place of its JSON.
+        var notebookNote: String?
+        if url.pathExtension.lowercased() == "ipynb", let nb = Notebook.parse(text) {
+            text = Notebook.view(nb)
+            notebookNote = Notebook.readNote(nb)
+        }
 
         var lines = text.components(separatedBy: "\n")
         if lines.last == "" { lines.removeLast() }
@@ -122,6 +128,7 @@ public struct ReadFileTool: Tool {
             out += "\n[Showing lines \(offset)–\(end) of \(lines.count). Use offset=\(end + 1) to read more.]"
             truncated = true
         }
+        if let notebookNote { out += "\n" + notebookNote }
         let (capped, cut) = capOutput(out, maxBytes: context.maxOutputBytes,
                                       hint: "Read a smaller range with offset and limit.")
         return ToolOutput(text: capped, truncated: truncated || cut)

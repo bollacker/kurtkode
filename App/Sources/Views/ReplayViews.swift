@@ -33,7 +33,7 @@ struct ReplaySheet: View {
     @State private var sweepResults: [ReplayRecord]?
 
     /// The levels this model takes, weakest first.
-    private var levels: [String] { Replay.effortLevels(api: endpoint?.kind.api ?? record.api, model: model) }
+    private var levels: [String] { Replay.effortLevels(api: endpoint?.api ?? record.api, model: model) }
 
     private var endpoint: Endpoint? { endpointID.flatMap { app.endpoint($0) } }
     private var recordedProvider: Bool { if case .object(let o) = record.request { o["provider"] != nil } else { false } }

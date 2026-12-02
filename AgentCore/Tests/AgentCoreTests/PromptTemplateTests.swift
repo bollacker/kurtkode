@@ -134,7 +134,8 @@ extension PromptTemplateTests {
         #expect(task.description.hasPrefix("Hand a self-contained task to a subagent, which works with a fresh context and "
                                            + "returns only its final report.")
                 && task.description.hasSuffix("Agents: explore (" + AgentDefinition.explore.description + "); general ("
-                                              + AgentDefinition.general.description + ")"))
+                                              + AgentDefinition.general.description + "); searcher ("
+                                              + AgentDefinition.searcher.description + ")"))
         let user = FileManager.default.temporaryDirectory.appending(path: "kk-tooltpl-\(UUID().uuidString.prefix(6))")
         try FileManager.default.createDirectory(at: user, withIntermediateDirectories: true)
         try "Delegate. Agents: {{agents}}\n".write(to: user.appending(path: "tool-task.md"), atomically: true, encoding: .utf8)

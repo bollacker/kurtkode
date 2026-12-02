@@ -170,13 +170,20 @@ extension TaskBank {
                     // run again, as the run's own new tests are for the edited-tests check. Only when the compiler said
                     // so: a suite that fails for another reason keeps the run's tests (a run's own failing test isn't
                     // removed to let it pass).
+                    // Tests the run added to an existing file clash the same way: that file is put back as it was for
+                    // the run again, and the run's version afterwards.
                     var clashNote: String?
                     if run.status != 0, let hidden, redeclared(run.output) {
                         let clashing = clashingNewTests(dir, testsPath, hidden)
-                        if !clashing.isEmpty {
-                            run = withAside(clashing, in: dir) { withOverlay(hidden, in: dir) { suite(test, in: dir, timeout: timeout, sandboxed: boxed) } }
-                            clashNote = "the run's \(clashing.joined(separator: ", ")) declares a type the hidden tests declare; set aside, the suite "
-                                + (run.status == 0 ? "passes" : "still fails")
+                        let edited = clashingEditedTests(dir, testsPath, hidden)
+                        if !clashing.isEmpty || !edited.isEmpty {
+                            run = withAside(clashing, in: dir) { withBaseVersions(edited, in: dir) {
+                                withOverlay(hidden, in: dir) { suite(test, in: dir, timeout: timeout, sandboxed: boxed) }
+                            } }
+                            let what = (clashing.isEmpty ? [] : ["the run's \(clashing.joined(separator: ", ")) declares a type the hidden tests declare; set aside"])
+                                + (edited.isEmpty ? [] : ["the tests the run added to \(edited.joined(separator: ", ")) declare a name the hidden tests declare; "
+                                    + "that file as it was"])
+                            clashNote = what.joined(separator: "; ") + ", the suite " + (run.status == 0 ? "passes" : "still fails")
                         }
                     }
                     var kept = true, keptNote: String?
@@ -262,23 +269,66 @@ extension TaskBank {
             + "\n… " + tail
     }
 
-    /// The run's new files under `testsPath` that declare a type (struct, class, enum, actor) a file in `hidden` declares,
-    /// or a top-level Go function or type: Go won't compile a package that declares one twice.
+    /// The names a test file declares that another file in its package or module can clash with: a type (struct,
+    /// class, enum, actor), or a top-level Go function or type. Go won't compile a package that declares one twice.
+    static func declaredNames(_ text: String) -> Set<String> {
+        let re = try! NSRegularExpression(pattern: #"\b(?:struct|class|enum|actor)\s+([A-Za-z_][A-Za-z0-9_]*)"#
+            + #"|(?m)^(?:func|type)\s+([A-Za-z_][A-Za-z0-9_]*)"#)
+        return Set(re.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { m in
+            (Range(m.range(at: 1), in: text) ?? Range(m.range(at: 2), in: text)).map { String(text[$0]) }
+        })
+    }
+
+    /// The run's new files under `testsPath` that declare a name a file in `hidden` declares (`declaredNames`).
     static func clashingNewTests(_ dir: URL, _ testsPath: String, _ hidden: URL) -> [String] {
-        func types(_ text: String) -> Set<String> {
-            let re = try! NSRegularExpression(pattern: #"\b(?:struct|class|enum|actor)\s+([A-Za-z_][A-Za-z0-9_]*)"#
-                + #"|(?m)^(?:func|type)\s+([A-Za-z_][A-Za-z0-9_]*)"#)
-            return Set(re.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { m in
-                (Range(m.range(at: 1), in: text) ?? Range(m.range(at: 2), in: text)).map { String(text[$0]) }
-            })
-        }
-        let theirs = types(shell("tar -xzOf \(q(hidden.path))").output)
+        let theirs = declaredNames(shell("tar -xzOf \(q(hidden.path))").output)
         guard !theirs.isEmpty else { return [] }
         return shell("git -C \(q(dir.path)) -c core.quotePath=false ls-files --others --exclude-standard -- \(q(testsPath))").output
             .split(separator: "\n").map(String.init).filter { file in
                 let text = (try? String(contentsOf: dir.appending(path: file), encoding: .utf8)) ?? ""
-                return !types(text).isDisjoint(with: theirs)
+                return !declaredNames(text).isDisjoint(with: theirs)
             }
+    }
+
+    /// The fixture's test files the run changed that now declare a name a file in `hidden` declares, which the file
+    /// didn't declare at the base commit: tests the run added to an existing file. One that clashed before the run is
+    /// the fixture's, not the run's, and isn't counted.
+    static func clashingEditedTests(_ dir: URL, _ testsPath: String, _ hidden: URL) -> [String] {
+        let theirs = declaredNames(shell("tar -xzOf \(q(hidden.path))").output)
+        guard !theirs.isEmpty else { return [] }
+        let base = Fixtures.base(dir)
+        let git = "git -C \(q(dir.path)) -c core.quotePath=false"
+        return shell("\(git) diff \(base) --name-only --no-renames --diff-filter=M -- \(q(testsPath))").output
+            .split(separator: "\n").map(String.init).filter { file in
+                let now = declaredNames((try? String(contentsOf: dir.appending(path: file), encoding: .utf8)) ?? "")
+                let before = declaredNames(shell("\(git) show \(q(base + ":" + file)) 2>/dev/null").output)
+                return !now.subtracting(before).isDisjoint(with: theirs)
+            }
+    }
+
+    /// `body` with `files` as the fixture's base commit has them, then the run's versions put back.
+    static func withBaseVersions<T>(_ files: [String], in dir: URL, _ body: () -> T) -> T {
+        guard !files.isEmpty else { return body() }
+        let fm = FileManager.default
+        let base = Fixtures.base(dir)
+        let backup = fm.temporaryDirectory.appending(path: "kk-base-\(UUID().uuidString.prefix(8))")
+        defer { try? fm.removeItem(at: backup) }
+        var swapped: [String] = []
+        for f in files {
+            let original = shell("git -C \(q(dir.path)) -c core.quotePath=false show \(q(base + ":" + f)) 2>/dev/null")
+            guard original.status == 0 else { continue }
+            let to = backup.appending(path: f)
+            try? fm.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard (try? fm.copyItem(at: dir.appending(path: f), to: to)) != nil,
+                  (try? Data(original.output.utf8).write(to: dir.appending(path: f))) != nil else { continue }
+            swapped.append(f)
+        }
+        let value = body()
+        for f in swapped {
+            try? fm.removeItem(at: dir.appending(path: f))
+            try? fm.copyItem(at: backup.appending(path: f), to: dir.appending(path: f))
+        }
+        return value
     }
 
     /// `body` with `files` moved out of `dir`, then put back.

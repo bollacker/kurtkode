@@ -64,6 +64,8 @@ public struct CostEntry: Codable, Sendable, Hashable, Identifiable {
         case retryAttempt
         /// A reply from the fallback model.
         case fallbackReply
+        /// A step the worker model took on the main run's conversation (`AgentConfig.worker`).
+        case workerReply
         /// An empty or marker-only reply that the loop asked again.
         case nudgedReply
         /// A compaction's summary, and the cached attempt that fell back to a plain one.
@@ -81,6 +83,10 @@ public struct CostEntry: Codable, Sendable, Hashable, Identifiable {
         case side
         /// A cross-vendor review of a change (`CodeReview`).
         case review
+        /// Whether a cited page supports a report's claim (`CitationCheck`).
+        case citationCheck
+        /// A query to a search service for `web_search` (`SearchBackend`): no model, priced per search.
+        case webSearch
     }
 
     /// Whether the usage is the server's final word on the request.
@@ -183,7 +189,10 @@ extension CostEntry {
                          servedModel: meta?.reportedModel.flatMap { $0 == meta?.requestedModel ? nil : $0 },
                          requestIDs: meta?.requestIDs, reply: m.id, ended: stop, finish: meta?.finishReason, billing: billing,
                          tokens: usage, usageRaw: meta?.usageRaw, listPrice: listPrice, unpricedReason: unpricedReason,
-                         charged: client.api == .openai && usage?.costIsEstimate != true ? usage?.cost : nil,
+                         // The ChatGPT plan pays: nothing is charged per request (the list price says what the API
+                         // would have charged; the plan's usage meter is in ChatGPT's settings).
+                         charged: client.chatGPTPlan ? (usage == nil ? nil : 0)
+                            : client.api == .openai && usage?.costIsEstimate != true ? usage?.cost : nil,
                          timeToFirstToken: meta?.timeToFirstToken, duration: duration, outputTokensPerSecond: tps)
     }
 
@@ -238,6 +247,12 @@ public enum PriceLookup: Sendable {
                 return .unknown("\(model) isn't in the price list (\(PriceList.version))")
             }
             return .known(p, source: client.api == .anthropic ? "Anthropic list price" : "Gemini list price", version: PriceList.version)
+        case .responses:
+            guard let p = PriceList.price(api: .responses, model: model, on: day) else {
+                return .unknown("\(model) isn't in the price list (\(PriceList.version))")
+            }
+            return .known(p, source: client.chatGPTPlan ? "OpenAI list price (the ChatGPT plan pays)" : "OpenAI list price",
+                          version: PriceList.version)
         case .openai:
             guard client.isThirdParty else { return .local }
             if let (p, read) = await RemotePrices.shared.price(client: client, model: model) {
@@ -563,6 +578,7 @@ extension CostEntry {
         switch api {
         case .anthropic: return "Anthropic"
         case .gemini: return "Google"
+        case .responses: return "OpenAI"
         case .openai: return host ?? "?"
         }
     }

@@ -78,7 +78,7 @@ public enum TerminalText {
     // MARK: Text from outside
 
     /// The styles this program writes. Text from outside reaches `safe` with these allowed: none of them can hide text.
-    private static let ownStyles: Set<String> = ["", "0", "1", "2", "3", "7", "31", "32", "33", "34", "36"]
+    private static let ownStyles: Set<String> = ["", "0", "1", "2", "3", "7", "31", "32", "33", "34", "35", "36"]
 
     private static func isBidiControl(_ v: UInt32) -> Bool {
         (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v) || v == 0x200E || v == 0x200F || v == 0x061C
@@ -174,30 +174,126 @@ public enum TerminalText {
     /// `plain`, on one row.
     public static func oneLine(_ s: String) -> String { plain(s).replacingOccurrences(of: "\n", with: " ") }
 
-    /// Plain text (no escapes) broken into rows of at most `width` cells; a newline always breaks. For each character
-    /// index of the text, where it lands: (row, column). The extra last entry is the end of the text.
+    /// Plain text (no escapes) broken into rows of at most `width` cells, at a space where a row has one after its first
+    /// word (a word longer than a row is cut); a newline always breaks. For each character index of the text, where it
+    /// lands: (row, column). The extra last entry is the end of the text.
     public static func layout(_ text: [Character], width limit: Int) -> (rows: [String], positions: [(row: Int, column: Int)]) {
         var rows = [""], positions: [(row: Int, column: Int)] = [], row = 0, column = 0
-        for c in text {
+        // This row's last space with a word before it: its character index and where in the row it is.
+        var space: (index: Int, offset: Int)?
+        var word = false
+        for (i, c) in text.enumerated() {
             if c.isNewline {
                 positions.append((row, column))
                 rows.append("")
                 row += 1
                 column = 0
+                space = nil
+                word = false
                 continue
             }
             let w = width(of: c)
-            if column + w > limit {
+            if column + w > limit, c == " " {
                 rows.append("")
                 row += 1
                 column = 0
+                space = nil
+                word = false
+            } else if column + w > limit {
+                rows.append("")
+                if let s = space {
+                    // The word after the space moves down; the space stays at the end of its row.
+                    let moved = Array(rows[row])[(s.offset + 1)...]
+                    rows[row] = String(Array(rows[row])[...s.offset])
+                    row += 1
+                    column = 0
+                    for (k, m) in moved.enumerated() {
+                        positions[s.index + 1 + k] = (row, column)
+                        column += width(of: m)
+                    }
+                    rows[row] = String(moved)
+                    word = !moved.isEmpty
+                } else {
+                    row += 1
+                    column = 0
+                    word = false
+                }
+                space = nil
+                if column + w > limit {
+                    rows.append("")
+                    row += 1
+                    column = 0
+                }
             }
+            if c == " ", word { space = (i, Array(rows[row]).count) }
+            if c != " " { word = true }
             positions.append((row, column))
             rows[row].append(c)
             column += w
         }
         positions.append((row, column))
         return (rows, positions)
+    }
+
+    /// A finished line, styles allowed, broken at spaces into rows of at most `width` cells; a word longer than a row is
+    /// cut. Rows after the first start with `continuation`, so a list item's text lines up under its first word. A style
+    /// open at a break is closed at the row's end and opened again after `continuation`.
+    public static func wrap(_ line: String, width limit: Int, continuation: String = "") -> [String] {
+        guard limit > 0, width(line) > limit else { return [line] }
+        let hang = width(continuation)
+        var rows: [String] = []
+        var row = "", column = 0
+        var open: [String] = []
+        // The row's last space with a word before it: its UTF-8 offset in `row`, and the styles open there.
+        var space: (offset: Int, styles: [String])?
+        var word = false
+        func closed(_ r: String, _ styles: [String]) -> String { styles.isEmpty ? r : r + "\u{1B}[0m" }
+        func breakRow() {
+            if let s = space {
+                let bytes = Array(row.utf8)
+                let after = String(decoding: bytes[(s.offset + 1)...], as: UTF8.self)
+                rows.append(closed(String(decoding: bytes[..<s.offset], as: UTF8.self), s.styles))
+                row = continuation + s.styles.joined() + after
+                column = hang + width(after)
+                word = !after.isEmpty
+            } else {
+                rows.append(closed(row, open))
+                row = continuation + open.joined()
+                column = hang
+                word = false
+            }
+            space = nil
+        }
+        scan(line) { part, escape in
+            if escape {
+                row += part
+                if part.hasSuffix("m") {
+                    let params = part.dropFirst(2).dropLast()
+                    if params.isEmpty || params == "0" { open = [] } else { open.append(String(part)) }
+                }
+                return true
+            }
+            guard let c = part.first else { return true }
+            let w = width(of: c)
+            if c == " " {
+                if !rows.isEmpty, column == hang, !word { return true }      // spaces left over from a break
+                if column + 1 > limit {            // a space at the edge ends the row
+                    space = nil
+                    breakRow()
+                    return true
+                }
+                if word { space = (row.utf8.count, open) }
+            } else {
+                if column + w > limit { breakRow() }
+                if column + w > limit, column > hang { space = nil; breakRow() }
+                word = true
+            }
+            row.append(c)
+            column += w
+            return true
+        }
+        rows.append(row)
+        return rows
     }
 }
 

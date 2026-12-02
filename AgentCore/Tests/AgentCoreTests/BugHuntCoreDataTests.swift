@@ -196,14 +196,14 @@ import Testing
 
         // /retry takes back the newest reply, the other process's, not this one's stale last.
         _ = try await mine.retry()
-        #expect(mine.session.messages.map(\.content) == ["one", "First.", "two", "Third."])
+        #expect(mine.session.messages.map(\.content).filter { !$0.hasPrefix("[kurtkode: permission mode") } == ["one", "First.", "two", "Third."])
         let last = try JSONDecoder().decode(JSONValue.self, from: try #require(MockServer.requestBodies(host).last))
         guard case .object(let o) = last, case .array(let msgs) = o["messages"] else { Issue.record("body"); return }
         let users = msgs.compactMap { m -> String? in
             guard case .object(let mo) = m, mo["role"] == "user", case .string(let t) = mo["content"] else { return nil }
             return t
         }
-        #expect(users == ["one", "two"])
+        #expect(users.filter { !$0.hasPrefix("[kurtkode: permission mode") } == ["one", "two"])
     }
 
     // MARK: 26. Trash takes the companions; rewrites are atomic; orphaned shadow repositories go

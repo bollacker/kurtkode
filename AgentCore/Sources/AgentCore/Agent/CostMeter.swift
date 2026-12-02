@@ -95,6 +95,16 @@ public final class CostMeter: @unchecked Sendable {
 
     public static let stopPrefix = "Stopped at "
 
+    /// Only the run's limit is reached: the session's, project's and day's aren't (a research run may wrap up, U2).
+    public var onlyRunLimitReached: Bool {
+        let run = run
+        guard let l = runLimit, run >= l else { return false }
+        if let l = sessionLimit, sessionBefore + run >= l { return false }
+        if let l = projectLimit, projectBefore + run >= l { return false }
+        if let l = dayLimit, dayBefore + run >= l { return false }
+        return true
+    }
+
     /// The limit reached, in words ("this run's limit of $2.00: it has spent $2.03"); nil while under both.
     public var reached: String? {
         let run = run

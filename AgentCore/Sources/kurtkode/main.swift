@@ -22,8 +22,20 @@ func fail(_ message: String, code: Int32 = 1) -> Never {
 
 // kurtkode inspect | replay | export: the Debug window's views of a recorded session (no agent run).
 // A subcommand after leading options (`kurtkode -C ~/proj inspect`) counts too: it isn't a prompt.
-let rawArguments = CLIOptions.subcommandFirst(Array(CommandLine.arguments.dropFirst()), names: SetupCommands.names.union(DebugCommands.names))
+let rawArguments = CLIOptions.subcommandFirst(Array(CommandLine.arguments.dropFirst()), names: SetupCommands.names.union(DebugCommands.names).union(["acp"]))
     ?? Array(CommandLine.arguments.dropFirst())
+// kurtkode acp …: the Agent Client Protocol agent on stdio, for editors (U17).
+if rawArguments.first == "acp" {
+    exit(await ACPMain.run(Array(rawArguments.dropFirst())))
+}
+// kurtkode schedule …: launchd jobs that run -p (U16).
+if rawArguments.first == "schedule" {
+    let program = Bundle.main.executablePath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+    let (text, ok) = Schedules.command(Array(rawArguments.dropFirst()), folder: FileManager.default.currentDirectoryPath, model: nil, mode: nil,
+                                       program: program)
+    print(text)
+    exit(ok ? 0 : 1)
+}
 if let first = rawArguments.first, SetupCommands.names.contains(first) {
     exit(await SetupCommands.run(rawArguments, settings: AppSettings()) { Renderer.write(to: .standardOutput)($0) })
 }
@@ -35,8 +47,32 @@ if let first = rawArguments.first, DebugCommands.names.contains(first) {
     exit(await DebugCommands.run(rawArguments, settings: AppSettings(), cwd: URL(fileURLWithPath: dir)) { Renderer.write(to: .standardOutput)($0) })
 }
 
+// kurtkode check-citations FILE [-m endpoint:model] [other options]: U2c without a session (the judge is -m's model, or the
+// default one).
+var citationFile: String?
+var optionArguments = rawArguments
+if optionArguments.first == "check-citations" {
+    guard optionArguments.count >= 2, !optionArguments[1].hasPrefix("-") else { fail("usage: kurtkode check-citations FILE [-m endpoint:model]", code: 2) }
+    citationFile = optionArguments[1]
+    optionArguments.removeFirst(2)
+}
+
+// kurtkode research "QUESTION" [--limit DOLLARS] [other options]: U2 without the interactive screen.
+var researchArguments: String?
+if optionArguments.first == "research" {
+    guard optionArguments.count >= 2, !optionArguments[1].hasPrefix("-") else { fail("usage: kurtkode research \"QUESTION\" [--limit DOLLARS]", code: 2) }
+    var question = optionArguments[1]
+    optionArguments.removeFirst(2)
+    if let i = optionArguments.firstIndex(of: "--limit") {
+        guard i + 1 < optionArguments.count else { fail("--limit needs an amount in dollars", code: 2) }
+        question += " --limit " + optionArguments[i + 1]
+        optionArguments.removeSubrange(i...(i + 1))
+    }
+    researchArguments = question
+}
+
 let options: CLIOptions
-do { options = try CLIOptions.parse(rawArguments) }
+do { options = try CLIOptions.parse(optionArguments) }
 catch { fail("\(error)", code: 2) }
 if options.help { print(CLIOptions.usage); exit(0) }
 if options.version { print("kurtkode 0.1"); exit(0) }
@@ -57,6 +93,14 @@ let interactive = !options.printMode
 let session: CLISession
 do { session = try await CLISession(settings: settings, workspace: cwd, options: options) }
 catch { fail("\(error)") }
+if let citationFile {
+    let file = citationFile.hasPrefix("/") || citationFile.hasPrefix("~") ? citationFile
+        : FileManager.default.currentDirectoryPath + "/" + citationFile
+    let (text, report) = await session.checkCitations(file) { line in FileHandle.standardError.write(Data((line + "\n").utf8)) }
+    print(text)
+    // 0: every citation verified or supported; 1: some aren't; 2: the check couldn't run.
+    exit(report.map { $0.results.allSatisfy(\.isGood) ? 0 : 1 } ?? 2)
+}
 
 if options.listSessions {
     let list = (try? await session.sessions()) ?? []
@@ -80,7 +124,8 @@ let useLiveScreen = interactive && !options.plain && TerminalUI.available
 let historyFile = settings.support.appending(path: "cli-history.jsonl")
 let commandNames = SlashCommands.all(workspace: cwd, builtinSkills: session.builtinSkills).map(\.name) + CLICommands.names
 let editor = LineEditor(history: interactive ? InputHistory(fileURL: settings.support.appending(path: "cli-history.jsonl")) : nil,
-                        completer: LineEditor.completions(commands: { commandNames }, files: { fileIndex.all }))
+                        completer: LineEditor.completions(commands: { commandNames + (session.hub?.promptCommands.map(\.name) ?? []) },
+                                                          files: { fileIndex.all }))
 
 /// The live screen, once it's started: output and questions go through it, so nothing lands in the middle of the frame.
 final class Live: @unchecked Sendable {
@@ -99,14 +144,23 @@ let writeOut = Renderer.write(to: .standardOutput)
 @Sendable func emit(_ text: String) {
     if let ui = live.ui { ui.put(text) } else { writeOut(text) }
 }
-@Sendable func say(_ text: String) { emit(text + "\n") }
+/// `say`, by another name for where a local `say` hides it.
+@Sendable func sayLine(_ text: String) { say(text) }
+/// A message for the user, its lines broken between words at the terminal's width (a pipe gets them as they are).
+@Sendable func say(_ text: String) {
+    guard let width = Renderer.terminalColumns() else { emit(text + "\n"); return }
+    let lines = text.components(separatedBy: "\n").flatMap { line in
+        line.isEmpty ? [""] : TerminalText.wrap(line, width: width, continuation: String(line.prefix { $0 == " " }))
+    }
+    emit(lines.joined(separator: "\n") + "\n")
+}
 
 /// Reads an entry off the cooperative pool (reading blocks). Answers to questions aren't kept in the history.
 @Sendable func ask(_ prompt: String, card: String = "", remember: Bool = false, choices: QuestionChoices? = nil) async -> String? {
     if let ui = live.ui { return await ui.ask(prompt, card: card, choices: choices) }
     if !card.isEmpty { emit(card) }
     return await withCheckedContinuation { cont in
-        DispatchQueue.global().async { cont.resume(returning: editor.read(prompt: prompt, remember: remember)) }
+        OwnThread.run { cont.resume(returning: editor.read(prompt: prompt, remember: remember)) }
     }
 }
 
@@ -168,13 +222,14 @@ if interactive {
         case nil:
             card += "  \(TerminalText.visible(request.call.arguments))\n"
         }
-        let always = request.suggestedRule.map { "  [a] always allow \($0.displayName)" } ?? ""
+        let always = ApprovalPrompt.choices(request)
         // Without the live screen a line typed ahead (or an Enter pressed while the reply streamed) sits in the
         // terminal's buffer and would answer this card unseen: drop it. The live screen reads keys itself.
         if live.ui == nil { ApprovalPrompt.flushTypedAhead() }
         // An empty answer asks again in every mode, and the end of input or Ctrl-C denies.
         return await ApprovalPrompt.decide(card: card + "  [y] yes  [n] no\(always)  or type what to do instead\n",
-                                           suggestedRule: request.suggestedRule) { prompt, card in
+                                           suggestedRule: request.suggestedRule, broaderRule: request.broaderRule,
+                                           canSave: request.saveScope != nil) { prompt, card in
             await promptReading.read(prompt, card: card)
         }
     }
@@ -219,15 +274,22 @@ if interactive {
     session.presentPlan = { proposal in
         await promptTurns.take()
         var card = bell + "\n" + bold("Plan") + (proposal.file.map { "  (saved in \($0.path))" } ?? "") + "\n\n" + TerminalText.plain(proposal.plan) + "\n\n"
-        card += "  [1] approve, accept edits   [2] approve, full auto   [3] revise (say what to change)   [4] reject\n"
+        card += "  [1] approve, accept edits   [2] approve, full auto   [3] revise (comment by line, or say what to change)   [4] reject\n"
         var decision: PlanDecision?
         while decision == nil, !Task.isCancelled, let typed = await promptReading.read("  › ", card: card) {
             card = ""
             decision = PlanDecision.parse(typed)
             if case .revise(let feedback)? = decision, feedback.isEmpty {
-                say("  What should change?")
-                let more = await promptReading.read("  › ")?.trimmingCharacters(in: .whitespaces) ?? ""
-                decision = more.isEmpty ? nil : .revise(more)
+                // U12: comments on lines, by number, as the app's card takes them; an empty line sends.
+                let lines = PlanComment.lines(proposal.plan)
+                let width = String(lines.count).count
+                say(lines.enumerated().map { "  " + String(repeating: " ", count: width - String($0.offset + 1).count)
+                    + "\($0.offset + 1)  " + TerminalText.plain($0.element) }.joined(separator: "\n"))
+                say("  What should change? \"N: text\" comments on line N; other lines are a general note; an empty line sends.")
+                var typedLines: [String] = []
+                while let line = await promptReading.read("  › "), !line.trimmingCharacters(in: .whitespaces).isEmpty { typedLines.append(line) }
+                let (comments, note) = PlanComment.parse(typedLines, plan: proposal.plan)
+                decision = comments.isEmpty && note.isEmpty ? nil : .revise(comments: comments, note: note)
             }
         }
         await promptTurns.give()
@@ -242,6 +304,20 @@ if interactive {
         await CostReconciler.run(store: store, since: Date().addingTimeInterval(-30 * 86_400), client: { id in
             s.endpoint(id).flatMap { e in s.apiKey(for: e).map { ChatClient(endpoint: e, apiKey: $0) } }
         })
+    }
+}
+
+// MARK: Plugins (U8): their hooks and MCP servers wait for the user's approval, asked before the servers start.
+
+for plugin in Plugins.enabled(project: cwd) where !plugin.isApproved {
+    if interactive {
+        print(TerminalText.visible("The plugin \(plugin.name) has hooks or MCP servers that run on your Mac as you, outside the sandbox:"))
+        for line in plugin.approvalLines { print(TerminalText.visible("  " + line)) }
+        if let a = await ask("Allow them? [y/N] "), ["y", "yes"].contains(a.lowercased()) {
+            do { try Plugins.approve(plugin) } catch { print("  couldn't save that: \(error.localizedDescription)") }
+        }
+    } else {
+        warn("skipping the hooks and MCP servers of the plugin \(plugin.name) (not approved yet: kurtkode plugin approve \(plugin.name))")
     }
 }
 
@@ -265,7 +341,28 @@ if options.mcp {
     }
     if let hub = session.hub {
         for s in await hub.statusList {
-            if case .failed(let why) = s.state { warn("MCP server \(s.entry.name) failed: \(why)") }
+            switch s.state {
+            case .failed(let why):
+                warn("MCP server \(s.entry.name) failed: \(why)")
+            case .needsLogin(let why) where interactive:
+                print(TerminalText.visible("MCP server \(s.entry.name): \(why)"))
+                guard let a = await ask("Sign in to \(s.entry.name) now, in the browser? [y/N] "), ["y", "yes"].contains(a.lowercased()) else { continue }
+                do {
+                    try await hub.login(s.entry.name, status: { print(TerminalText.visible($0)) }, open: { BrowserOpener.open($0) })
+                    let now = await hub.statusList.first { $0.entry.name == s.entry.name }
+                    switch now?.state {
+                    case .ready?: print("Signed in to \(s.entry.name): \(now?.toolNames.count ?? 0) tools.")
+                    case .needsLogin(let why)?, .failed(let why)?: print(TerminalText.visible("Signed in, but \(s.entry.name) still refuses: \(why)"))
+                    default: break
+                    }
+                } catch {
+                    print(TerminalText.visible("Not signed in to \(s.entry.name): \(error.localizedDescription)"))
+                }
+            case .needsLogin(let why):
+                warn("MCP server \(s.entry.name) isn't used: \(why)")
+            default:
+                break
+            }
         }
     }
 }
@@ -276,13 +373,14 @@ _ = session.loadHooks()
 if let problem = session.hookProblem { warn(problem) }
 if let pending = session.pendingHooks {
     if interactive {
-        print("This project's .kurtkode/settings.json has hooks, commands that would run outside the sandbox as the agent works:")
+        print(pending.approvalText.dropLast() + ":")
         for c in pending.commands { print(TerminalText.visible("  \(c)")) }
         if let a = await ask("Allow them? [y/N] "), ["y", "yes"].contains(a.lowercased()) {
             do { try session.approveHooks() } catch { print("  couldn't save that: \(error.localizedDescription)") }
         }
     } else {
-        warn("skipping the project's hooks (not approved yet; approve them in the app or an interactive kurtkode)")
+        warn("skipping the project's " + (pending.hasHooks && pending.hasChecks ? "hooks and checks" : pending.hasChecks ? "checks" : "hooks")
+             + " (not approved yet; approve them in the app or an interactive kurtkode)")
     }
 }
 
@@ -413,6 +511,109 @@ func stoppable<T>(_ work: @escaping @Sendable () async -> T) async -> T? {
     return task.isCancelled ? nil : outcome.value
 }
 
+// MARK: /goal and /loop (U16)
+
+@Sendable func dimmed(_ s: String) -> String { tty ? "\u{1B}[2m\(s)\u{1B}[0m" : s }
+
+/// A desktop notification and the bell when a goal, loop or scheduled run ends (Settings' "Notify me", or --notify).
+@MainActor func notifyEnd(_ line: String, force: Bool = false) {
+    guard force || settings.run.notify else { return }
+    if tty { _ = try? FileHandle.standardError.write(contentsOf: Data("\u{7}".utf8)) }
+    DesktopNotice.post(title: "kurtkode · \(cwd.lastPathComponent)", body: line)
+}
+
+/// Stops the running send when `deadline` passes (a goal's or -p's time limit); cancel it when the send ends.
+func deadlineTimer(_ deadline: Date?) -> Task<Void, Never>? {
+    deadline.map { d in
+        Task {
+            try? await Task.sleep(for: .seconds(max(0, d.timeIntervalSinceNow)))
+            if !Task.isCancelled { running.lock.withLock { running.task }?.cancel() }
+        }
+    }
+}
+
+/// Drives a goal or loop: each run gets what's left of its limits, Esc or Ctrl-C stops the whole of it, and its end is
+/// said and notified. Returns how the last run ended. `output`: -p's format, each run's result printed in it (JSON:
+/// one object a run), the goal's own lines on stderr.
+@MainActor func runRepeating(_ r: RepeatRun, output: CLIOptions.Output? = nil) async -> AgentStop? {
+    let toStderr = output != nil
+    let say: @Sendable (String) -> Void = { line in if toStderr { writeErr(line + "\n") } else { sayLine(line) } }
+    say(r.summary)
+    session.repeating = r
+    defer {
+        session.repeating = nil
+        live.ui?.update { $0.repeating = nil }
+    }
+    var prompt = r.firstPrompt, wait: TimeInterval = 0, last: AgentStop?
+    while true {
+        if wait > 0 {
+            let wait = wait
+            live.ui?.update { $0.repeating = r.status() + " · next in " + RepeatRun.durationText(wait) }
+            say(dimmed("Next run in \(RepeatRun.durationText(wait)). Esc stops the loop."))
+            guard await stoppable({ () -> Bool in
+                do { try await Task.sleep(for: .seconds(wait)); return true } catch { return false }
+            }) == true else {
+                r.stop()
+                let line = r.endLine("Stopped.")
+                say(line)
+                return .cancelled
+            }
+        }
+        r.runStarting()
+        live.ui?.update { $0.repeating = r.status() }
+        if live.ui == nil { say(output == nil ? dimmed(r.status()) : r.status()) }
+        if r.runs > 0 { say(dimmed("› " + (prompt.split(separator: "\n").first.map(String.init) ?? prompt))) }
+        let from = session.session.messages.count
+        let timer = deadlineTimer(r.deadline)
+        let toSend = prompt
+        let renderer = output.map { Renderer(style: .print($0), showThinking: options.showThinking) } ?? makeRenderer()
+        if output != nil { renderer.startWaitingLine() }
+        last = await runTurn(renderer) { try await session.send(toSend) }
+        if output != nil { renderer.finish(session: session.session.header.id, model: session.model) }
+        timer?.cancel()
+        fileIndex.refresh(session.workspace)
+        let meter = session.lastMeter
+        let note = last == .costLimit && meter?.onlyRunLimitReached == false ? meter?.reached : nil
+        let result = RepeatRun.RunResult(session: session.session, from: from, stop: last, sessionSpent: await session.spentSoFar(),
+                                         limitNote: note)
+        var check: RepeatRun.CheckResult?
+        if let command = r.needsCheck(last) {
+            say(dimmed("Checking: \(command)"))
+            check = await stoppable { await session.runCheck(command) }
+            if check == nil { r.stop() }
+            else if let c = check { say(dimmed(c.passed ? "The check passed." : "The check failed" + (c.exitCode.map { " (exit \($0))" } ?? "") + ".")) }
+        }
+        switch r.next(after: result, check: check) {
+        case .send(let text, let after):
+            prompt = text
+            wait = after
+        case .finished(let why):
+            let line = r.endLine(why)
+            say(line)
+            notifyEnd(line)
+            return last
+        }
+    }
+}
+
+// MARK: kurtkode research: one research run, then exit
+
+if let researchArguments {
+    let (run, refusal) = session.startResearch(researchArguments)
+    guard let run else { fail(refusal ?? "", code: 2) }
+    // Nobody can approve here: the report's write needs a mode that allows edits (searches and fetches are allowed).
+    guard session.mode != .ask else { fail("research writes its report without asking: run it with --mode edits (or auto)", code: 2) }
+    writeErr("Researching; the report goes to \(run.report).\n")
+    let renderer = Renderer(style: .print(options.output), showThinking: options.showThinking)
+    renderer.startWaitingLine()
+    let stop = await runTurn(renderer) { try await session.send(run.prompt) }
+    renderer.finish(session: session.session.header.id, model: session.model)
+    let outcome = await session.finishResearch(stop: stop) { line in writeErr(line + "\n") }
+    await session.hub?.shutdown()
+    print(outcome?.text ?? "The research run didn't start.")
+    exit(outcome?.exitCode ?? 2)
+}
+
 // MARK: -p: one prompt, then exit
 
 if !interactive {
@@ -423,11 +624,36 @@ if !interactive {
         prompt = prompt.isEmpty ? piped : prompt + "\n\n" + piped
     }
     guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { fail("-p needs a prompt (an argument or stdin)", code: 2) }
+    // A /goal or /loop prompt (a scheduled goal): its runs, then 0 if it was met or ran its count, 1 otherwise.
+    if let (name, arguments) = SlashCommands.parse(prompt), ["goal", "loop"].contains(name) {
+        let spent = await session.spentSoFar()
+        let (r, refusal) = name == "goal" ? RepeatRun.goal(arguments, spentBefore: spent) : RepeatRun.loop(arguments, spentBefore: spent)
+        guard let r else { fail(refusal ?? "", code: 2) }
+        _ = await runRepeating(r, output: options.output)
+        await session.hub?.shutdown()
+        if options.notify, !settings.run.notify { notifyEnd(r.endLine(r.endedBecause ?? ""), force: true) }
+        exit(r.met ? 0 : 1)
+    }
     let renderer = Renderer(style: .print(options.output), showThinking: options.showThinking)
     let fullPrompt = prompt
+    renderer.startWaitingLine()
+    let timer = deadlineTimer(options.timeLimit.map { Date().addingTimeInterval($0) })
     let stop = await runTurn(renderer) { try await session.send(fullPrompt) }
+    timer?.cancel()
     renderer.finish(session: session.session.header.id, model: session.model)
     await session.hub?.shutdown()
+    if options.notify {
+        let why: String
+        switch stop {
+        case .completed?: why = "Done" + (session.session.messages.last(where: { $0.role == .assistant })?.content
+            .split(separator: "\n").first.map { ": " + $0.prefix(140) } ?? ".")
+        case .costLimit?: why = (session.lastMeter?.stopNote ?? "Stopped at the spending limit.")
+        case .cancelled?: why = options.timeLimit.map { "Stopped at the time limit of " + RepeatRun.durationText($0) + "." } ?? "Stopped."
+        case .stepLimit?: why = "Paused at the step limit."
+        default: why = "Ended: \(stop.map { "\($0)" } ?? "it didn't start")."
+        }
+        notifyEnd(why, force: true)
+    }
     switch stop {
     case .completed?: exit(0)
     case .cancelled?: exit(130)
@@ -441,18 +667,26 @@ do {
     if let note = try await session.prepareModel() { print(note) }
 } catch { fail("\(error)\n`kurtkode doctor` checks this setup; `kurtkode endpoint add` adds a server; -m chooses a model.") }
 let toolCount = (await session.hub?.allTools.count) ?? 0
-print(bold("kurtkode") + " · \(session.model) on \(session.endpoint.name) · \(cwd.lastPathComponent) · \(session.mode.displayName)"
+/// A startup line, broken between words at the terminal's width.
+func printWrapped(_ s: String) {
+    guard let width = Renderer.terminalColumns() else { print(s); return }
+    print(TerminalText.wrap(s, width: width).joined(separator: "\n"))
+}
+printWrapped(bold("kurtkode") + " · \(session.model) on \(session.endpoint.name) · \(cwd.lastPathComponent) · \(session.mode.displayName)"
       + (toolCount > 0 ? " · \(toolCount) MCP tools" : "")
       + session.session.folders.map { " · +\($0.displayPath)\($0.writable ? "" : " (read-only)")" }.joined() + (session.session.messages.isEmpty ? "" : " · resumed (\(session.session.messages.count) messages)"))
-print(useLiveScreen
+printWrapped(useLiveScreen
       ? "Type a message, or /help for commands. @ attaches a file, ! runs a command, # remembers a fact. Esc stops a run."
       : "Type a message, /help for commands, @path to attach a file, !command to run one. Ctrl-C stops a reply "
         + "(during a subagent, first just the subagent).")
-if [.anthropic, .gemini].contains(session.endpoint.kind), let stale = PriceList.staleness() { print(stale) }
+if [.anthropic, .gemini].contains(session.endpoint.kind), let stale = PriceList.staleness() { printWrapped(stale) }
 // A resumed session whose prompt cache has expired: what the next message costs, before it's typed (caching plan 1.7).
-if interactive, let cold = CacheLedger.coldResumeNote(last: session.session.lastReplyCost) { print(cold) }
+if interactive, let cold = CacheLedger.coldResumeNote(last: session.session.lastReplyCost) { printWrapped(cold) }
 
-@Sendable func allCommands() -> [SlashCommand] { SlashCommands.all(workspace: cwd, builtinSkills: session.builtinSkills) + CLICommands.all }
+/// With the running MCP servers' prompts (U7) last.
+@Sendable func allCommands() -> [SlashCommand] {
+    SlashCommands.all(workspace: cwd, builtinSkills: session.builtinSkills) + CLICommands.all + (session.hub?.promptCommands ?? [])
+}
 
 func makeRenderer() -> Renderer {
     guard let ui = live.ui else { return Renderer(style: .interactive, showThinking: options.showThinking) }
@@ -641,7 +875,20 @@ func askEscalation(_ offer: EscalationOffer) async -> String? {
     case "good", "bad":
         return await session.rateLatestRun(up: name == "good", note: arguments)
     case "diff":
-        return await session.diff(arguments)
+        let words = arguments.split(separator: " ").map { $0.lowercased() }
+        guard words.first == "revert" else { return await session.diff(arguments) }
+        // /diff revert N [session]: one part, as /diff parts numbers them, after a yes.
+        guard let n = words.dropFirst().first.flatMap({ Int($0) }) else { return "Which part? /diff parts lists them; /diff revert N reverts one." }
+        let scope: ProjectSnapshots.Scope = words.dropFirst(2).first?.hasPrefix("s") == true ? .session : .lastRun
+        guard let found = try? await session.parts(scope), found.parts.indices.contains(n - 1) else {
+            return "There's no part \(n): /diff parts" + (scope == .session ? " session" : "") + " lists them."
+        }
+        let part = found.parts[n - 1]
+        guard part.revertable else { return "\(part.change.path) changed again since; revert the whole file instead (/rewind)." }
+        say("Part \(n): \(part.change.path)  \(part.hunk.first ?? "")\n" + part.hunk.dropFirst().prefix(20)
+            .map { "  " + String($0.hasSuffix("\r") ? $0.dropLast() : $0) }.joined(separator: "\n"))
+        guard PromptWord.yes(await ask("Revert this part? [y/N] ")) else { return "Not reverted." }
+        return await session.revertPart(part, from: found.from)
     case "rewind":
         let points = await session.rewindPoints()
         guard !points.isEmpty else { return "Nothing to rewind to yet." }
@@ -763,6 +1010,33 @@ func act(on text: String) async -> AgentStop? {
         switch command.kind {
         case .custom(let template, _):
             message = SlashCommands.expand(template, arguments: arguments)
+        case .mcpPrompt(let server, let prompt, let promptArguments):
+            // The server fills the prompt in; its text is sent as the message, its images with it.
+            guard let hub = session.hub else { say("MCP is off in this session."); return nil }
+            do {
+                let values = try MCPPrompts.values(promptArguments, typed: arguments, command: name)
+                let filled = try await hub.prompt(server: server, name: prompt, arguments: values)
+                if !filled.images.isEmpty {
+                    if session.acceptsImages {
+                        let dir = settings.sessionStore.imagesDirectory(for: session.session.header)
+                        session.pendingImages += filled.images.compactMap { try? ImageStore.save($0.data, in: dir) }
+                    } else {
+                        say("The prompt has \(filled.images.count) image\(filled.images.count == 1 ? "" : "s"), and \(session.model) can't see images, so "
+                            + (filled.images.count == 1 ? "it's" : "they're") + " left out.")
+                    }
+                }
+                guard !filled.text.isEmpty || !session.pendingImages.isEmpty else {
+                    say("The \(server) MCP server's \(prompt) prompt came back empty.")
+                    return nil
+                }
+                message = filled.text.isEmpty ? "[The \(prompt) prompt's images.]" : filled.text
+            } catch let f as ToolFailure {
+                say(f.message)
+                return nil
+            } catch {
+                say("The \(server) MCP server couldn't fill in \(prompt): \(error.localizedDescription)")
+                return nil
+            }
         case .builtIn:
             if name == "init" { message = SlashCommands.initPrompt }
             else if name == "retry" {
@@ -783,6 +1057,45 @@ func act(on text: String) async -> AgentStop? {
                 }
                 say("Escalating to \(offer.toLabel)…")
                 message = handOver
+            }
+            else if name == "research" {
+                let (run, refusal) = session.startResearch(arguments)
+                guard let run else { say(refusal ?? ""); return nil }
+                say("Researching; the report goes to \(run.report).")
+                let stop = await runTurn(makeRenderer()) { try await session.send(run.prompt) }
+                fileIndex.refresh(session.workspace)
+                guard let outcome = await stoppable({ await session.finishResearch(stop: stop) { say($0) } }) else {
+                    say("(citation check stopped)")
+                    return stop
+                }
+                if let outcome { say(outcome.text) }
+                return stop
+            }
+            else if name == "goal" || name == "loop" {
+                if arguments.lowercased() == "stop" {
+                    say("No \(name) is running. Esc stops one while it runs.")
+                    return nil
+                }
+                let spent = await session.spentSoFar()
+                let (r, refusal) = name == "goal" ? RepeatRun.goal(arguments, spentBefore: spent) : RepeatRun.loop(arguments, spentBefore: spent)
+                guard let r else { say(refusal ?? ""); return nil }
+                return await runRepeating(r)
+            }
+            else if name == "schedule" {
+                let program = Bundle.main.executablePath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+                say(Schedules.command(Schedules.words(arguments), folder: session.workspace.root.path,
+                                      model: session.endpoint.name + ":" + session.model, mode: Schedules.modeName(session.mode),
+                                      program: program).text)
+                return nil
+            }
+            else if name == "check-citations" {
+                say("Checking citations…")
+                guard let (text, _) = await stoppable({ await session.checkCitations(arguments) }) else {
+                    say("(stopped)")
+                    return nil
+                }
+                say(text)
+                return nil
             }
             else if name == "review" {
                 say("Reviewing…")

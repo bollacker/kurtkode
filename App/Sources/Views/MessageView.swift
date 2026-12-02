@@ -31,7 +31,7 @@ struct MessageView: View {
                 SubagentReportView(text: message.content, run: run)
             } else if message.contextNote == true {
                 Label(FrozenSystemPrompt.noteLabel(message.content), systemImage: "info.circle")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     .help(message.content)
             } else {
                 UserBubble(text: message.content, images: message.images ?? [], rewind: rewind, fork: fork)
@@ -52,10 +52,7 @@ struct UserBubble: View {
     var fork: (() -> Void)?
     @State private var hovering = false
 
-    private func copy() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-    }
+    private func copy() { Pasteboard.copy(text) }
 
     var body: some View {
         #if DEBUG
@@ -143,6 +140,7 @@ struct AssistantMessage: View {
     var rate: ((Bool) -> Void)?
     var fork: (() -> Void)?
     @State private var hovering = false
+    @State private var selecting = false
 
     var body: some View {
         #if DEBUG
@@ -174,13 +172,17 @@ struct AssistantMessage: View {
             // Turns that only call tools skip the footer; the final answer carries it.
             if let meta = message.meta, message.toolCalls.isEmpty {
                 HStack(spacing: 10) {
-                    Text(footer(meta)).font(.caption).foregroundStyle(.secondary)
+                    Text(footer(meta)).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    // Always there: a drag selects within one paragraph or block only (the reply is drawn in pieces).
+                    if !message.content.isEmpty {
+                        Button("Copy") { Pasteboard.copy(message.content) }
+                            .buttonStyle(.link).font(.caption)
+                            .help("Copy the whole reply as Markdown")
+                        Button("Select Text…") { selecting = true }
+                            .buttonStyle(.link).font(.caption)
+                            .help("Show the reply as plain text, to select and copy any part of it")
+                    }
                     if hovering {
-                        Button("Copy") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(message.content, forType: .string)
-                        }
-                        .buttonStyle(.link).font(.caption)
                         if let retry { Button("Retry", action: retry).buttonStyle(.link).font(.caption) }
                         if let fork {
                             Button("Fork", action: fork).buttonStyle(.link).font(.caption)
@@ -195,6 +197,7 @@ struct AssistantMessage: View {
                 .frame(maxWidth: .infinity, minHeight: 16, alignment: .leading)
                 .contentShape(Rectangle())
                 .onHover { hovering = $0 }
+                .sheet(isPresented: $selecting) { SelectTextSheet(text: message.content) }
             }
         }
     }
@@ -214,6 +217,43 @@ struct AssistantMessage: View {
     }
 }
 
+/// Copying text to the general pasteboard.
+enum Pasteboard {
+    static func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+}
+
+/// A reply as plain, editable-looking but read-only text: any range can be selected (a drag in the transcript stays
+/// inside one paragraph or block), and Copy All takes the whole of it.
+struct SelectTextSheet: View {
+    let text: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Select any part and press ⌘C.").font(.callout).foregroundStyle(.secondary)
+            ScrollView {
+                Text(verbatim: text)
+                    .font(.body.monospaced())
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+            }
+            .background(.background, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
+            HStack {
+                Spacer()
+                Button("Copy All") { Pasteboard.copy(text); dismiss() }
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 560, idealWidth: 680, minHeight: 360, idealHeight: 520)
+    }
+}
+
 /// Says why a turn ended, when it wasn't a normal finish.
 struct StopNotice: View {
     let meta: TurnMeta
@@ -225,7 +265,7 @@ struct StopNotice: View {
         if let (icon, text, color) = notice {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: icon)
-                Text(text)
+                Text(text).textSelection(.enabled)
                 if let retry { Button("Retry", action: retry).buttonStyle(.link) }
             }
             .font(.callout)

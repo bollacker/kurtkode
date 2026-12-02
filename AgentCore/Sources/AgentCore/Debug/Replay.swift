@@ -134,6 +134,16 @@ public enum Replay {
             o["generationConfig"] = .object(config)
             if let system = options.systemPrompt { o["systemInstruction"] = ["parts": [["text": .string(system)]]] }
             o["contents"] = withoutImages(o["contents"], key: "parts")
+        case .responses:
+            o["model"] = .string(options.model)
+            o["stream"] = true
+            if let e = options.reasoningEffort {
+                var reasoning: [String: JSONValue] = [:]
+                if case .object(let r)? = o["reasoning"] { reasoning = r }
+                reasoning["effort"] = e.isEmpty ? nil : .string(e)
+                o["reasoning"] = reasoning.isEmpty ? nil : .object(reasoning)
+            }
+            if let system = options.systemPrompt { o["instructions"] = .string(system) }
         }
         if dropped > 0 { warnings.append("\(dropped) image\(dropped == 1 ? " isn't" : "s aren't") in the record; replayed without \(dropped == 1 ? "it" : "them").") }
         let encoder = JSONEncoder()
@@ -146,6 +156,7 @@ public enum Replay {
     public static func effortLevels(api: WireAPI, model: String) -> [String] {
         switch api {
         case .openai: ["none", "low", "medium", "high"]
+        case .responses: ["none", "low", "medium", "high", "xhigh"]
         case .anthropic:
             switch AnthropicWire.generation(model) {
             case .budget: ["none", "low", "medium", "high"]           // "none": no thinking; others set a budget
@@ -218,6 +229,7 @@ public enum Replay {
         case .openai: "the OpenAI-compatible API"
         case .anthropic: "Anthropic's API"
         case .gemini: "Google's Gemini API"
+        case .responses: "OpenAI's Responses API"
         }
     }
 
@@ -333,7 +345,7 @@ public enum Replay {
         lines.append("curl -sN '\(record.url)' \\")
         lines.append("  -H 'Content-Type: application/json' \\")
         switch record.api {
-        case .openai:
+        case .openai, .responses:
             if !local { lines.append("  -H \"Authorization: Bearer $KURTKODE_API_KEY\" \\") }
         case .anthropic:
             lines.append("  -H \"x-api-key: $KURTKODE_API_KEY\" \\")

@@ -249,9 +249,9 @@ public enum Spending {
     }
 
     /// A request in a run made for it by another model, and not the run's own work: a grader's or reviewer's
-    /// judgment, a summary, a fallback reply.
+    /// judgment, a summary, a fallback reply, a worker's step (counted under the worker's model).
     static func isOtherModelsWork(_ e: CostEntry, in run: AgentRunRecord) -> Bool {
-        [.grading, .review, .summary, .summaryAttempt, .fallbackReply].contains(e.purpose)
+        [.grading, .review, .summary, .summaryAttempt, .fallbackReply, .workerReply].contains(e.purpose)
             && (e.servedModel ?? e.requestedModel) != run.setup.model && e.requestedModel != run.setup.model
     }
 

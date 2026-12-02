@@ -178,7 +178,9 @@ private final class Asked: @unchecked Sendable {
         #expect(rule("npm --prefix x test") == .command("npm --prefix x test"))
         #expect(rule("timeout 60 swift test") == .command("timeout 60 swift test"))
         #expect(rule("env FOO=1 make") == .command("env FOO=1 make"))
-        #expect(rule("FOO=1 make test") == .command("FOO=1 make test"))
+        // A plain assignment in front is looked past (`SafeEnv`); one that could change what runs keeps the line.
+        #expect(rule("FOO=1 make test") == .command("make test"))
+        #expect(rule("PYTHONPATH=x make test") == .command("PYTHONPATH=x make test"))
         #expect(rule("bash script.sh") == .command("bash script.sh"))
         #expect(rule("python3 x.py") == .command("python3 x.py"))
         #expect(rule("python3 -m pytest -q") == .command("python3 -m pytest"))

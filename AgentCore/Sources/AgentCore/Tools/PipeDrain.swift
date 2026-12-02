@@ -2,13 +2,26 @@ import Foundation
 
 /// Reads a pipe to its end on a background thread, so a process writing to it can't stall on a full pipe
 /// while another of its pipes is being read. `wait()` returns everything read.
+/// Blocking work (waiting for a child process, reading its pipes, writing its stdin) runs on a thread of its own, not
+/// GCD's shared pool. That pool has about 64 threads: when that many callers block in it waiting on work queued to the
+/// same pool (a pipe read, a stdin write, a termination handler), the queued work never runs and nothing returns. The
+/// full test suite, running many git commands at once, hung that way for hours.
+public enum OwnThread {
+    public static func run(_ name: String = "kurtkode.blocking", _ body: @escaping @Sendable () -> Void) {
+        let t = Thread(block: body)
+        t.name = name
+        t.qualityOfService = .userInitiated
+        t.start()
+    }
+}
+
 final class PipeDrain: @unchecked Sendable {
     private let lock = NSLock()
     private var data = Data()
     private let done = DispatchSemaphore(value: 0)
 
     init(_ handle: FileHandle) {
-        DispatchQueue.global().async { [self] in
+        OwnThread.run("kurtkode.pipe-drain") { [self] in
             let d = handle.readDataToEndOfFile()
             lock.withLock { data = d }
             done.signal()

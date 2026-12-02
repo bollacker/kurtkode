@@ -25,6 +25,22 @@ public struct HookCommand: Codable, Sendable, Hashable {
     public var type: String?
     public var command: String
     public var timeout: Double?
+    /// Claude Code's `if`: a permission rule (`Bash(git push *)`, `Edit(*.ts)`) the tool call must match for the hook to
+    /// run. Tool events only.
+    public var condition: String?
+    /// Set for a plugin's hooks (U8): `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA`. Not read from settings files.
+    public var env: [String: String]?
+
+    enum CodingKeys: String, CodingKey { case type, command, timeout, condition = "if", env }
+
+    public init(type: String? = "command", command: String, timeout: Double? = nil, condition: String? = nil,
+                env: [String: String]? = nil) {
+        self.type = type
+        self.command = command
+        self.timeout = timeout
+        self.condition = condition
+        self.env = env
+    }
 }
 
 public struct HookMatcher: Codable, Sendable, Hashable {
@@ -43,13 +59,17 @@ public struct HookMatcher: Codable, Sendable, Hashable {
     }
 }
 
-/// One settings file's hooks.
+/// One settings file's hooks, and its checks after edits (`EditChecks`), which a project approval covers with them.
 public struct HookConfig: Codable, Sendable, Hashable {
     public var hooks: [String: [HookMatcher]]?
+    public var checks: [String: CheckRule]?
 
-    public var isEmpty: Bool { (hooks ?? [:]).values.allSatisfy { $0.allSatisfy { $0.hooks.isEmpty } } }
+    public var isEmpty: Bool {
+        (hooks ?? [:]).values.allSatisfy { $0.allSatisfy { $0.hooks.isEmpty } } && (checks ?? [:]).isEmpty
+    }
 
-    /// What a project approval covers: every event, matcher, and command. Any change asks again.
+    /// What a project approval covers: every event, matcher, command and check. Any change asks again. (A file with
+    /// no checks encodes as it did before checks existed, so earlier approvals still hold.)
     public var fingerprint: String {
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
@@ -57,7 +77,73 @@ public struct HookConfig: Codable, Sendable, Hashable {
     }
 
     /// Every command, for showing the user what they'd approve.
-    public var commands: [String] { (hooks ?? [:]).sorted { $0.key < $1.key }.flatMap { e in e.value.flatMap { $0.hooks.map { "\(e.key): \($0.command)" } } } }
+    public var commands: [String] {
+        (hooks ?? [:]).sorted { $0.key < $1.key }.flatMap { e in e.value.flatMap { $0.hooks.map { "\(e.key): \($0.command)" } } }
+            + (checks ?? [:]).sorted { $0.key < $1.key }.map { "Check after editing \($0.key): \($0.value.command)" }
+    }
+
+    /// Whether it has hooks (they run outside the sandbox) and checks (in it), for the approval's wording.
+    public var hasHooks: Bool { !(hooks ?? [:]).values.allSatisfy { $0.allSatisfy { $0.hooks.isEmpty } } }
+    public var hasChecks: Bool { !(checks ?? [:]).isEmpty }
+
+    /// What a project's file would add, for the approval: "This project's .kurtkode/settings.json has …".
+    public var approvalText: String {
+        let hookText = "hooks, commands that would run on your Mac outside the sandbox as the agent works"
+        let checkText = "checks, commands that would run in the sandbox after the agent edits matching files, their failures "
+            + "shown to the model"
+        let what = hasHooks && hasChecks ? hookText + "; and " + checkText : hasChecks ? checkText : hookText
+        return "This project's settings (.kurtkode/settings.json, or Claude Code's .claude/settings.json) have " + what + "."
+    }
+
+    /// Adds another file's hooks and checks to these.
+    public mutating func merge(_ other: HookConfig) {
+        for (event, list) in other.hooks ?? [:] { hooks = hooks ?? [:]; hooks![event, default: []] += list }
+        for (k, v) in other.checks ?? [:] { checks = checks ?? [:]; checks![k] = checks![k] ?? v }
+    }
+
+    /// Hooks in Claude Code's format from an untyped event map (`{"PreToolUse": [{"matcher": …, "hooks": [...]}]}`),
+    /// keeping what kurtkode can run: its events, `command` handlers. The rest is named in the second result. `env` is
+    /// set on each command and `substitutions` (`${NAME}`) filled in its text; exec form (`args`) becomes a quoted line.
+    public static func parse(_ events: JSONValue, env: [String: String]? = nil,
+                             substitutions: [String: String] = [:]) -> (HookConfig, skipped: [String]) {
+        guard case .object(let map) = events else { return (HookConfig(), ["hooks that aren't an object of events"]) }
+        var out: [String: [HookMatcher]] = [:]
+        var skipped: [String] = []
+        for (event, groups) in map.sorted(by: { $0.key < $1.key }) {
+            guard HookEvent(rawValue: event) != nil else {
+                skipped.append("Its \(event) hooks are skipped: kurtkode has no \(event) event.")
+                continue
+            }
+            for group in groups.arrayValue ?? [] {
+                guard case .object(let g) = group else { continue }
+                var commands: [HookCommand] = []
+                for handler in g["hooks"]?.arrayValue ?? [] {
+                    guard case .object(let h) = handler else { continue }
+                    let type = h["type"]?.stringValue ?? "command"
+                    guard type == "command", var command = h["command"]?.stringValue else {
+                        skipped.append("Its \(type) hooks on \(event) are skipped: kurtkode runs command hooks only.")
+                        continue
+                    }
+                    if let args = h["args"]?.arrayValue?.compactMap(\.stringValue) {
+                        command = ([command] + args).map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }.joined(separator: " ")
+                    }
+                    let timeout: Double? = { if case .number(let n)? = h["timeout"] { n } else { nil } }()
+                    commands.append(HookCommand(type: "command", command: Plugins.substitute(command, substitutions), timeout: timeout,
+                                                condition: h["if"]?.stringValue, env: env))
+                }
+                if !commands.isEmpty { out[event, default: []].append(HookMatcher(matcher: g["matcher"]?.stringValue, hooks: commands)) }
+            }
+        }
+        return (HookConfig(hooks: out.isEmpty ? nil : out), Array(NSOrderedSet(array: skipped)).compactMap { $0 as? String })
+    }
+
+    /// The hooks in a Claude Code settings file (`.claude/settings.json`), which holds much else; nil when it has none.
+    public static func loadClaude(_ url: URL) -> HookConfig? {
+        guard let data = try? Data(contentsOf: url), case .object(let o)? = try? JSONDecoder().decode(JSONValue.self, from: data),
+              let events = o["hooks"] else { return nil }
+        let config = parse(events).0
+        return config.isEmpty ? nil : config
+    }
 
     public static func userFile(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
         home.appending(path: ".kurtkode/settings.json")
@@ -100,36 +186,51 @@ public struct Hooks: Sendable {
     public var sessionID: String
     public var cwd: URL
     public var transcriptPath: String?
+    /// The checks after edits from the same files (`EditChecks`); run by the loop, not as hooks.
+    public var checks: EditChecks
 
     /// kurtkode's tool names → Claude Code's, so matchers written for Claude Code work.
-    static let claudeNames = ["bash": "Bash", "edit_file": "Edit", "write_file": "Write", "read_file": "Read", "web_fetch": "WebFetch",
+    static let claudeNames = ["bash": "Bash", "edit_file": "Edit", "write_file": "Write", "read_file": "Read", "web_fetch": "WebFetch", "web_search": "WebSearch",
                               "glob": "Glob", "grep": "Grep", "list_dir": "LS", "todo_write": "TodoWrite", "task": "Task",
                               "skill": "Skill", "ask_user": "AskUserQuestion",
                               "bash_output": "BashOutput", "kill_shell": "KillShell"]
 
-    public init(matchers: [HookEvent: [HookMatcher]], sessionID: String, cwd: URL, transcriptPath: String? = nil) {
+    public init(matchers: [HookEvent: [HookMatcher]], sessionID: String, cwd: URL, transcriptPath: String? = nil,
+                checks: EditChecks = EditChecks()) {
         self.matchers = matchers
         self.sessionID = sessionID
         self.cwd = cwd
         self.transcriptPath = transcriptPath
+        self.checks = checks
     }
 
-    public var isEmpty: Bool { matchers.values.allSatisfy(\.isEmpty) }
+    public var isEmpty: Bool { matchers.values.allSatisfy(\.isEmpty) && checks.isEmpty }
 
     /// The user's hooks, plus the project's when approved. Also returns the project's hooks when they're
     /// waiting for approval, for the frontend to ask about.
+    ///
+    /// Claude Code's settings files count too (check 0.3): `~/.claude/settings.json` with the user's own, and a project's
+    /// `.claude/settings.json` and `.claude/settings.local.json` with its `.kurtkode/settings.json`, under one approval.
+    /// Plugins' hooks (U8) are added when the plugin is on and its hooks are approved.
     public static func load(workspace: URL, approvals: HookApprovals, sessionID: String, transcriptPath: String? = nil,
-                            home: URL = FileManager.default.homeDirectoryForCurrentUser) -> (hooks: Hooks, pending: HookConfig?, problem: String?) {
+                            home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                            plugins: [Plugin]? = nil) -> (hooks: Hooks, pending: HookConfig?, problem: String?) {
         var configs: [HookConfig] = []
         var pending: HookConfig?
         var problem: String?
         do { if let user = try HookConfig.load(HookConfig.userFile(home: home)) { configs.append(user) } }
         catch { problem = error.localizedDescription }
+        if let claude = HookConfig.loadClaude(home.appending(path: ".claude/settings.json")) { configs.append(claude) }
         do {
-            if let project = try HookConfig.load(HookConfig.projectFile(workspace)), !project.isEmpty {
+            var project = try HookConfig.load(HookConfig.projectFile(workspace)) ?? HookConfig()
+            for name in [".claude/settings.json", ".claude/settings.local.json"] {
+                if let claude = HookConfig.loadClaude(workspace.appending(path: name)) { project.merge(claude) }
+            }
+            if !project.isEmpty {
                 if approvals.isApproved(project, workspace: workspace) { configs.append(project) } else { pending = project }
             }
         } catch { problem = error.localizedDescription }
+        for plugin in (plugins ?? Plugins.enabled(home: home, project: workspace)) where plugin.isApproved { configs.append(plugin.hooks) }
         var matchers: [HookEvent: [HookMatcher]] = [:]
         for c in configs {
             for (name, list) in c.hooks ?? [:] {
@@ -137,7 +238,8 @@ public struct Hooks: Sendable {
                 matchers[event, default: []] += list
             }
         }
-        return (Hooks(matchers: matchers, sessionID: sessionID, cwd: workspace, transcriptPath: transcriptPath), pending, problem)
+        return (Hooks(matchers: matchers, sessionID: sessionID, cwd: workspace, transcriptPath: transcriptPath,
+                      checks: EditChecks(configs.map(\.checks))), pending, problem)
     }
 
     // MARK: Results
@@ -161,7 +263,9 @@ public struct Hooks: Sendable {
     public func run(_ event: HookEvent, tool: String? = nil, input extra: [String: JSONValue] = [:]) async -> Outcome {
         var server: String?
         if case .object(let args)? = extra["tool_input"], case .string(let s)? = args["server"], MCPHub.resourceTools.contains(tool ?? "") { server = s }
+        let toolInput: [String: JSONValue] = { if case .object(let o)? = extra["tool_input"] { o } else { [:] } }()
         let commands = (matchers[event] ?? []).filter { $0.matches(tool, server: server) }.flatMap(\.hooks)
+            .filter { Self.conditionHolds($0.condition, tool: tool, input: toolInput) }
         var outcome = Outcome()
         guard !commands.isEmpty else { return outcome }
         var input: [String: JSONValue] = ["session_id": .string(sessionID), "cwd": .string(cwd.path),
@@ -171,7 +275,7 @@ public struct Hooks: Sendable {
         for (k, v) in extra { input[k] = v }
         let payload = TextToolCalls.encode(.object(input))
         for command in commands {
-            let r = await Self.execute(command.command, stdin: payload, cwd: cwd, timeout: command.timeout ?? 60)
+            let r = await Self.execute(command.command, stdin: payload, cwd: cwd, timeout: command.timeout ?? 60, env: command.env ?? [:])
             let label = command.command.count > 60 ? String(command.command.prefix(57)) + "…" : command.command
             if r.timedOut { outcome.errors.append("\(event.rawValue) hook timed out: \(label)"); continue }
             switch r.status {
@@ -229,15 +333,24 @@ public struct Hooks: Sendable {
     /// The hook runs in its own process group, so the timeout stops what it started too (a child holding stdout would
     /// otherwise keep the loop waiting), and stdin is written from a thread of its own after the watchdog is armed: a
     /// hook that never reads a large payload used to block the write, and so the loop, for as long as it ran.
-    static func execute(_ command: String, stdin: String, cwd: URL, timeout: TimeInterval) async -> Run {
+    /// Claude Code's `if` on a handler: true without one; for a tool event, whether the call matches the rule as a
+    /// permission rule would (`Bash(git push *)`); false for a rule kurtkode can't read or an event without a tool.
+    static func conditionHolds(_ condition: String?, tool: String?, input: [String: JSONValue]) -> Bool {
+        guard let c = condition?.trimmingCharacters(in: .whitespaces), !c.isEmpty else { return true }
+        guard let tool, let rule = PermissionRule(c, action: .allow, source: "hook") else { return false }
+        return PermissionRules(rules: [rule]).matches(rule, toolName: tool, args: ToolArguments(input))
+    }
+
+    static func execute(_ command: String, stdin: String, cwd: URL, timeout: TimeInterval, env extra: [String: String] = [:]) async -> Run {
         await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                cont.resume(returning: executeBlocking(command, stdin: stdin, cwd: cwd, timeout: timeout))
+            OwnThread.run {
+                cont.resume(returning: executeBlocking(command, stdin: stdin, cwd: cwd, timeout: timeout, env: extra))
             }
         }
     }
 
-    private static func executeBlocking(_ command: String, stdin: String, cwd: URL, timeout: TimeInterval) -> Run {
+    private static func executeBlocking(_ command: String, stdin: String, cwd: URL, timeout: TimeInterval,
+                                        env extra: [String: String] = [:]) -> Run {
         var inFDs: [Int32] = [0, 0], outFDs: [Int32] = [0, 0], errFDs: [Int32] = [0, 0]
         guard pipe(&inFDs) == 0 else { return Run(status: 127, stdout: "", stderr: "couldn't run: no pipe (errno \(errno))", timedOut: false) }
         guard pipe(&outFDs) == 0 else {
@@ -270,6 +383,7 @@ public struct Hooks: Sendable {
         env["PATH"] = LoginShell.path()
         env["KURTKODE_PROJECT_DIR"] = cwd.path
         env["CLAUDE_PROJECT_DIR"] = cwd.path
+        for (k, v) in extra { env[k] = v }
         let argv = ["/bin/zsh", "-lc", command]
         let cArgs = argv.map { strdup($0) } + [nil]
         let cEnv = env.map { strdup("\($0.key)=\($0.value)") } + [nil]

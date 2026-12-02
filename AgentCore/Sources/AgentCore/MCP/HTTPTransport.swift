@@ -17,11 +17,21 @@ public final class HTTPTransport: MCPTransport, @unchecked Sendable {
     private var replyReaders: [UUID: Task<Void, Never>] = [:]
     private var closed = false
     private let redirects = SameOriginRedirects()
+    /// A signed-in server's token source (`MCPOAuth.TokenSource`): asked before each request, and once more with the
+    /// refused token after a 401. nil: not signed in (the request goes without, or with the config's own header).
+    public typealias Authorizer = @Sendable (_ rejected: String?) async throws -> String?
+    let authorizer: Authorizer?
+    /// Hears the scope a 403 `insufficient_scope` asked for, so the next sign-in asks for it.
+    let stepUp: (@Sendable (String?) -> Void)?
+    private var bearer: String?
 
-    public init(url: URL, headers: [String: String] = [:], session: URLSession = .shared) {
+    public init(url: URL, headers: [String: String] = [:], session: URLSession = .shared, authorizer: Authorizer? = nil,
+                stepUp: (@Sendable (String?) -> Void)? = nil) {
         self.url = url
         self.headers = headers
         self.session = session
+        self.authorizer = authorizer
+        self.stepUp = stepUp
     }
 
     public func start(onMessage: @escaping @Sendable (Data) -> Void, onClose: @escaping @Sendable (String?) -> Void) async throws {
@@ -37,15 +47,23 @@ public final class HTTPTransport: MCPTransport, @unchecked Sendable {
         if body != nil { r.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         r.setValue(accept, forHTTPHeaderField: "Accept")
         for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
-        let (sid, version) = lock.withLock { (sessionID, protocolVersion) }
+        let (sid, version, bearer): (String?, String?, String?) = lock.withLock { (sessionID, protocolVersion, self.bearer) }
+        if let bearer { r.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
         if let sid { r.setValue(sid, forHTTPHeaderField: "Mcp-Session-Id") }
         if let version { r.setValue(version, forHTTPHeaderField: "MCP-Protocol-Version") }
         return r
     }
 
-    public func send(_ message: Data) async throws {
+    public func send(_ message: Data) async throws { try await send(message, retried: false) }
+
+    private func send(_ message: Data, retried: Bool) async throws {
         if lock.withLock({ closed }) { throw MCPError.transport("The connection is closed.") }
         let host = url.host() ?? url.absoluteString
+        if let authorizer, !retried {
+            let token = try await authorizer(nil)
+            lock.withLock { bearer = token }
+        }
+        let sent = lock.withLock { bearer }
         let bytes: URLSession.AsyncBytes, response: URLResponse
         do {
             (bytes, response) = try await session.bytes(for: request(method: "POST", body: message, accept: "application/json, text/event-stream"),
@@ -73,9 +91,19 @@ public final class HTTPTransport: MCPTransport, @unchecked Sendable {
             }
         case 401, 403:
             let body = String(decoding: (try? await Self.collect(bytes, limit: 2000)) ?? Data(), as: UTF8.self)
-            throw MCPError.transport("\(host) refused the request (HTTP \(http.statusCode)): check the server's token "
-                                     + "(Settings → MCP → Set Token…, or an Authorization header in its config)."
-                                     + (body.isEmpty ? "" : " It said: " + body.prefix(300)))
+            let challenge = MCPOAuth.Challenge.parse(http.value(forHTTPHeaderField: "WWW-Authenticate"))
+            // A refused token gets one refresh and one retry.
+            if http.statusCode == 401, let authorizer, let sent, !retried {
+                let fresh = try await authorizer(sent)
+                if let fresh, fresh != sent {
+                    lock.withLock { bearer = fresh }
+                    return try await send(message, retried: true)
+                }
+            }
+            if http.statusCode == 403, challenge?.error == "insufficient_scope" { stepUp?(challenge?.scope) }
+            let hasToken = sent != nil || headers.keys.contains { $0.lowercased() == "authorization" }
+            throw MCPError.unauthorized(.init(host: host, status: http.statusCode, challenge: challenge, sentToken: hasToken,
+                                              body: String(body.prefix(300))))
         case 300..<400:
             // Only same-origin redirects are followed (`SameOriginRedirects`), so the token never goes elsewhere.
             let to = http.value(forHTTPHeaderField: "Location").map { " to " + $0 } ?? ""

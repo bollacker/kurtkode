@@ -120,6 +120,7 @@ Flags are `"1"` when true and empty when false, so they work in sections.
 | `full_auto` | flag | Full Auto: actions run without asking |
 | `sandbox` | flag | commands run in the sandbox |
 | `network` | flag | the sandbox allows the network |
+| `localhost` | flag | the sandbox allows TCP on this Mac only (Settings → Sandbox; U13) |
 | `other_folders` | flag | the session has extra folders |
 | `writable_folders` | flag | one of them is read and write |
 | `mode` | text | `ask`, `acceptEdits`, `plan` or `fullAuto` |

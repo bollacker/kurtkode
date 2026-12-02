@@ -209,11 +209,19 @@ public struct BashTool: Tool {
         } else {
             head = "It ended at once (\(job.id): \(now.state)). " + (text.isEmpty ? "No output." : "Output:")
         }
+        // One that ended at once in the sandbox gets the note a foreground command gets: a dev server that couldn't bind
+        // its port was otherwise only a traceback (U13).
+        var sandboxNote = ""
+        if !now.isRunning, now.exitCode != 0, let sandbox = context.sandbox,
+           let note = await Self.sandboxNote(sandbox, tag: tag, since: job.started, output: all) {
+            sandboxNote = "\n[" + note + "]"
+        }
         let tail = now.isRunning
             ? "[\(job.id) is running. Its output goes to \(output.path). Read what's new with bash_output (id \"\(job.id)\", wait "
                 + "for it to finish with wait), stop it with kill_shell.]"
             : "[Its output is in \(output.path).]"
-        return ToolOutput(text: head + (text.isEmpty ? "" : "\n" + text) + "\n\n" + tail + (held.isEmpty ? "" : "\n[" + ShellState.heldNote(held) + "]"),
+        return ToolOutput(text: head + (text.isEmpty ? "" : "\n" + text) + "\n\n" + tail + sandboxNote
+                            + (held.isEmpty ? "" : "\n[" + ShellState.heldNote(held) + "]"),
                           isError: !now.isRunning && now.exitCode != 0, exitCode: now.exitCode, fullOutputPath: output.path)
     }
 
@@ -221,17 +229,30 @@ public struct BashTool: Tool {
     /// sandbox had nothing to do with the failure (a failing test run shouldn't get a sandbox lecture).
     static func sandboxNote(_ sandbox: SandboxPolicy, tag: String, since: Date, output: String) async -> String? {
         var blocked = await SandboxPolicy.denials(tag: tag, since: since)
-        if blocked.isEmpty, output.localizedCaseInsensitiveContains("not permitted") {   // log lines can lag a little
+        // Log lines can lag, more so on a busy Mac: up to three more looks when the output says it was refused.
+        for _ in 0..<3 where blocked.isEmpty && output.localizedCaseInsensitiveContains("not permitted") {
             try? await Task.sleep(for: .milliseconds(600))
             blocked = await SandboxPolicy.denials(tag: tag, since: since)
         }
         let nested = output.contains("sandbox_apply: Operation not permitted")
-        guard !blocked.isEmpty || nested else { return nil }
+        // The system logs a repeated denial once, so the same refusal a second time may leave no log line: the output's
+        // own "Operation not permitted" still says what happened (U13: a dev server tried again and again).
+        let unlogged = blocked.isEmpty && !nested && output.contains("Operation not permitted")
+        guard !blocked.isEmpty || nested || unlogged else { return nil }
         var note = "This command ran in the sandbox: it can write only inside the project and temp directories"
-            + (sandbox.allowNetwork ? "." : ", and has no network.")
+            + sandbox.networkClause()
+        if unlogged {
+            note += " \"Operation not permitted\" in its output is most likely the sandbox refusing it."
+        }
         if !blocked.isEmpty {
             note += " The sandbox blocked: " + blocked.prefix(8).joined(separator: "; ")
                 + (blocked.count > 8 ? "; and \(blocked.count - 8) more." : ".")
+        }
+        // Only when the output shows a connection or a port refused: a headless browser tries the network on its own too.
+        if blocked.contains("network") || unlogged, !sandbox.allowNetwork, !sandbox.allowLocalhost,
+           output.contains("ERR_ACCESS_DENIED") || output.localizedCaseInsensitiveContains("not permitted") {
+            note += " For a dev server or a page on localhost, the user can turn on Settings → Sandbox → \"Allow this Mac's "
+                + "network (localhost)\" (or run kurtkode --sandbox-localhost)."
         }
         if nested {
             note += " A tool tried to start its own sandbox, which can't run inside this one (for swift build and "

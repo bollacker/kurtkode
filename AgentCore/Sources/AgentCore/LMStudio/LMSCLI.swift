@@ -81,7 +81,7 @@ public struct LMSCLI: Sendable {
             try await withCheckedThrowingContinuation { cont in
                 // Blocking reads happen off the cooperative pool. Output is drained while the process runs:
                 // `lms load` prints enough progress-bar redraws to fill a pipe and stall if it isn't read.
-                DispatchQueue.global(qos: .userInitiated).async {
+                OwnThread.run {
                     let p = Process()
                     p.executableURL = executable
                     p.arguments = arguments

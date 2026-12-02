@@ -64,6 +64,31 @@ private func run(_ turns: [[Data]], tools: [any Tool] = AllTools.all, workspace:
 
     // MARK: Calls cut off at the output limit
 
+    /// A turn that only thinks and is cut off at the output limit: reasoning, no text, no call, finish reason "length".
+    private static let thinkingCut: [Data] = [
+        SSE.line(#"{"model":"test-model","choices":[{"index":0,"delta":{"reasoning_content":"Let me weigh every option..."},"finish_reason":null}]}"#),
+        SSE.line(#"{"model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#),
+        Data("data: [DONE]\n".utf8),
+    ]
+
+    @Test func aReplyCutOffWhileThinkingIsAskedAgainTwiceInARow() async throws {
+        let ws = try makeProject()
+        let (events, host) = await run([Self.thinkingCut, SSE.toolCall("c1", "read_file", #"{"path":"README.md"}"#),
+                                        Self.thinkingCut, Self.thinkingCut, SSE.content("Done.")], workspace: ws)
+        #expect(events.stop == .completed)
+        // The cut replies are stored with a note but never sent back; each is answered with a nudge.
+        let bodies = MockServer.requestBodies(host).map { String(decoding: $0, as: UTF8.self) }
+        #expect(bodies.count == 5)
+        #expect(bodies.allSatisfy { !$0.contains("Let me weigh every option") })
+        #expect(bodies[1].contains("used the whole output limit on thinking"))
+        let cut = events.all.compactMap { if case .assistant(let m) = $0, m.meta?.unsent == true { m } else { nil } }
+        #expect(cut.count == 3)
+        #expect(cut.allSatisfy { $0.meta?.notes?.contains { $0.hasPrefix("The reply spent the whole output limit thinking") } == true })
+        // A third in a row ends the run, as before.
+        let (third, _) = await run([Self.thinkingCut, Self.thinkingCut, Self.thinkingCut, SSE.content("Done.")], workspace: ws)
+        #expect(third.stop == .truncated)
+    }
+
     @Test func aCallCutOffAtTheOutputLimitIsRefusedWithTheReason() async throws {
         let ws = try makeProject()
         let (events, _) = await run([

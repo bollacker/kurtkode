@@ -74,12 +74,12 @@ private func testSettings() throws -> AppSettings {
 
         // It's an ordinary session file: the app lists it, and --continue picks it up.
         let saved = try #require(try await settings.sessionStore.load(session.session.header.id))
-        #expect(saved.messages.count == 6 && saved.model == "test-model")
+        #expect(saved.messages.count == 7 && saved.model == "test-model")     // with the mode's note (decision 6)
         var again = CLIOptions()
         again.continueLast = true
         let resumed = try await CLISession(settings: settings, workspace: ws.root, options: again) { _, _ in client }
         #expect(resumed.session.header.id == session.session.header.id)
-        #expect(resumed.session.messages.count == 6)
+        #expect(resumed.session.messages.count == 7)
     }
 
     /// The app added to the session this CLI has open: the next message goes on top of the whole conversation.
@@ -108,9 +108,9 @@ private func testSettings() throws -> AppSettings {
             guard case .object(let mo) = m, mo["role"] == "user", case .string(let t) = mo["content"] else { return nil }
             return t
         }
-        #expect(users == ["one", "remember Porcupine77", "what did I ask you to remember?"])
+        #expect(users.filter { !$0.hasPrefix("[kurtkode: permission mode") } == ["one", "remember Porcupine77", "what did I ask you to remember?"])
         #expect(notes.lock.withLock { notes.items }.contains { $0.contains("reloaded: 2 new messages") })
-        #expect(mine.session.messages.count == 6)
+        #expect(mine.session.messages.count == 7)                // with the mode's note
     }
 
     /// A project opened through a symlink is the same project: one place for its sessions, and -c and
@@ -181,7 +181,7 @@ private func testSettings() throws -> AppSettings {
         let stop = try await session.send("What is this project?")
         #expect(stop == .completed)
         // When the tool result was shown: the user message, the call, and the result were already in the file.
-        #expect(seen.lock.withLock { seen.counts } == [3])
+        #expect(seen.lock.withLock { seen.counts } == [4])          // and the mode's note after the user message
     }
 
     @Test func aHookBlockIsPrintedOnce() {
@@ -238,7 +238,7 @@ private func testSettings() throws -> AppSettings {
         // The @ mention went in as a read_file call before the first request.
         guard case .object(let first) = try JSONDecoder().decode(JSONValue.self, from: MockServer.requestBodies(host)[0]),
               case .array(let msgs)? = first["messages"] else { Issue.record("no request"); return }
-        #expect(msgs.count == 4)       // system, user, the synthetic read_file call, its result
+        #expect(msgs.count == 5)       // system, user, the mode's note, the synthetic read_file call, its result
     }
 }
 
@@ -262,7 +262,7 @@ private func testSettings() throws -> AppSettings {
         // The agent's first request carries the router's note, with the skill's instructions, after the user's message.
         let agent = String(decoding: bodies[1], as: UTF8.self)
         #expect(agent.contains("skill router loaded the") && agent.contains("Prove the flake and measure it"))
-        let notes = session.session.messages.filter { $0.contextNote == true }
+        let notes = session.session.messages.filter { $0.contextNote == true && !$0.content.hasPrefix("[kurtkode: permission mode") }
         #expect(notes.count == 1 && notes[0].content.contains("loaded the \"fix-flaky-tests\" skill"))
         #expect(session.session.costs.contains { $0.purpose == .routing })
         // --skill-router off asks nothing.

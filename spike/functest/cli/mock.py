@@ -29,7 +29,7 @@ class H(BaseHTTPRequestHandler):
             open(log + ".image", "wb").write(base64.b64decode(seen[-1][1]))
         with open(log, "a") as f:
             f.write(json.dumps({"i": i, "path": self.path, "model": req.get("model"), "messages": len(req.get("messages", [])),
-                                "max_tokens": req.get("max_tokens"), "step": step, "last": str((req.get("messages") or [{}])[-1].get("content"))[:200000], "users": [str(m.get("content"))[:200] for m in req.get("messages", []) if m.get("role") == "user"]}) + "\n")
+                                "max_tokens": req.get("max_tokens"), "tools": [(t.get("function") or t).get("name") for t in req.get("tools") or []], "step": step, "last": str((req.get("messages") or [{}])[-1].get("content"))[:200000], "users": [str(m.get("content"))[:200] for m in req.get("messages", []) if m.get("role") == "user"]}) + "\n")
         if step.get("sleep"): time.sleep(step["sleep"])
         if step.get("status"):
             body = json.dumps({"error": {"message": step.get("message", "mock error"), "code": step["status"]}}).encode()

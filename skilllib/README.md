@@ -9,11 +9,11 @@ library was measured against a no-skill baseline on three models (`RESULTS.md`).
 |---|---|
 | `TAXONOMY_FINAL.md` | **The final taxonomy**: every skill, what it covers, and what the tests showed |
 | `RESULTS.md` | How the skills were tested and what was measured |
-| `skills/` | The 30 skills |
+| `skills/` | The 31 skills (browser-check added with U13, 2026-11-15) |
 | `install/AGENTS-snippet.md` | Four lines for a project's `AGENTS.md`/`CLAUDE.md`; skills load far more often with it |
 | `packs/INDEX.md` | Vendor knowledge packs (React, Postgres, Terraform, …) to add per project instead of copying |
 | `STYLE.md` | How a skill in this library is written and tested |
-| `eval/` | The test harness, the 31 task cases and the results |
+| `eval/` | The test harness, the 32 task cases and the results |
 | `TAXONOMY_v0.md`, `EVALUATION.md`, `TAXONOMY_v1.md` | How we got here: first taxonomy, review of existing skills, target taxonomy |
 | `reports/`, `research_notes/` | The research on existing skills and on skill evaluation |
 

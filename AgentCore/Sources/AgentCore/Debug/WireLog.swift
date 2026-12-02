@@ -11,6 +11,7 @@ public final class WireTap: @unchecked Sendable {
     private var _lineBytes = 0
     private var _errorBody: String?
     private var _truncated = false
+    private var _headers: [String: String] = [:]
     /// The raw stream is kept up to this many bytes (a runaway reply can be very long).
     static let maxLineBytes = 4_000_000
 
@@ -26,13 +27,23 @@ public final class WireTap: @unchecked Sendable {
         }
     }
     func errorBody(_ s: String) { lock.withLock { _errorBody = s } }
+    /// The response's rate-limit and usage headers (never the request's, which carry the credential).
+    func responseHeaders(_ all: [AnyHashable: Any]) {
+        let kept = all.reduce(into: [String: String]()) { out, kv in
+            guard let name = (kv.key as? String)?.lowercased(), WireRecord.keptHeader(name) else { return }
+            // An opaque routing token: its presence and size, not its value.
+            out[name] = name == "x-codex-turn-state" ? "(\("\(kv.value)".utf8.count) bytes)" : "\(kv.value)"
+        }
+        if !kept.isEmpty { lock.withLock { _headers = kept } }
+    }
 
     /// What was seen, as a record for the reply `replyID`.
     public func record(replyID: UUID, startedAt: Date, duration: Double) -> WireRecord {
         lock.withLock {
             WireRecord(replyID: replyID, startedAt: startedAt, duration: duration, url: _url ?? "",
                        request: _body.map(WireRecord.compactRequest) ?? .null, statuses: _statuses,
-                       lines: _lines, linesTruncated: _truncated ? true : nil, errorBody: _errorBody)
+                       lines: _lines, linesTruncated: _truncated ? true : nil, errorBody: _errorBody,
+                       responseHeaders: _headers.isEmpty ? nil : _headers)
         }
     }
 }
@@ -53,6 +64,14 @@ public struct WireRecord: Codable, Sendable, Hashable {
     public var lines: [String]
     public var linesTruncated: Bool?
     public var errorBody: String?
+    /// The response's rate-limit and usage headers (`x-ratelimit-*`, `x-codex-*`, `openai-*`, `retry-after`): what a
+    /// server says about how much is left. Others aren't kept.
+    public var responseHeaders: [String: String]?
+
+    static func keptHeader(_ name: String) -> Bool {
+        name.hasPrefix("x-ratelimit") || name.hasPrefix("x-codex") || name.hasPrefix("openai-") || name == "retry-after"
+            || name.contains("usage") || name.contains("subscription")
+    }
 
     /// The request with images' data URLs replaced, so a session with screenshots doesn't store each one per turn.
     static func compactRequest(_ body: Data) -> JSONValue {
@@ -107,6 +126,10 @@ public struct WireRecord: Codable, Sendable, Hashable {
                 system = [["role": "system", "content": .string(text)]]
             }
             if case .array(let c)? = o["contents"] { return system + c }
+            return system
+        case .responses:
+            let system: [JSONValue] = o["instructions"].map { [["role": "system", "content": $0]] } ?? []
+            if case .array(let items)? = o["input"] { return system + items }
             return system
         }
         return []
@@ -230,6 +253,19 @@ public struct ApprovalRecord: Codable, Sendable, Hashable {
     public var waited: Double?
     /// The rule that allowed it, or the user's feedback with a denial, or why it was refused.
     public var detail: String?
+
+    /// The detail of a command that ran unasked because it only reads (U0).
+    public static let readOnlyDetail = "read-only"
+    /// A command that ran unasked because it only reads, outside Plan mode: it runs in Plan mode's sandbox and clean shell.
+    public var ranReadOnly: Bool { decider == .mode && allowed && detail == Self.readOnlyDetail }
+    /// The details of a command that ran unasked in the sandbox Full Auto would use: a test run
+    /// (`AgentConfig.testsWithoutAsking`), or any command with `sandboxedWithoutAsking` on.
+    public static let sandboxedTestsDetail = "sandboxed: runs tests"
+    public static let sandboxedDetail = "sandboxed"
+    /// A command that ran unasked in Full Auto's sandbox, outside Full Auto (`AgentLoop.workSandbox`).
+    public var ranSandboxed: Bool {
+        decider == .mode && allowed && (detail == Self.sandboxedTestsDetail || detail == Self.sandboxedDetail)
+    }
 
     public init(decider: Decider, allowed: Bool, waited: Double? = nil, detail: String? = nil) {
         self.decider = decider

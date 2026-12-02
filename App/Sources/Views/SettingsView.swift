@@ -16,6 +16,7 @@ struct SettingsView: View {
             EndpointSettings().tabItem { Label("Endpoints", systemImage: "server.rack") }.tag("endpoints")
             PoolSettings().tabItem { Label("Pool", systemImage: "square.stack.3d.up") }.tag("pool")
             MCPSettings().tabItem { Label("MCP", systemImage: "puzzlepiece.extension") }.tag("mcp")
+            PluginSettings().tabItem { Label("Plugins", systemImage: "shippingbox") }.tag("plugins")
         }
         .frame(width: 660, height: 500)
     }
@@ -29,6 +30,8 @@ struct GenerationSettings: View {
     @AppStorage(Pref.detectRepetition) private var detectRepetition = true
     @AppStorage(Pref.maxSteps) private var maxSteps = 100
     @AppStorage(Pref.builtinSkills) private var builtinSkills = true
+    @AppStorage(Pref.autoCommit) private var autoCommit = false
+    @AppStorage(Pref.autoCommitTrailer) private var autoCommitTrailer = AutoCommit.defaultTrailer
     @AppStorage(Pref.skillRouting) private var skillRouting = SkillRouting.auto.rawValue
     @AppStorage(Pref.defaultContextLength) private var contextLength = 32768
     @AppStorage(Pref.systemPrompt) private var systemPrompt = ""
@@ -64,6 +67,7 @@ struct GenerationSettings: View {
             NotificationSettings()
             PrivacySettings()
             WebSearchSettings()
+            SearchBackendSettings()
             SubagentModelPicker()
             FallbackModelPicker()
             ChatToolsSettings()
@@ -86,6 +90,16 @@ struct GenerationSettings: View {
                      + "agent is told to load it. Small and local models seldom load skills by themselves; asked "
                      + "directly they pick well. Automatic: on for LM Studio and other OpenAI-compatible servers, off for "
                      + "Claude and Gemini.").font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Git") {
+                Toggle("Commit each finished run's edits", isOn: $autoCommit)
+                TextField("Trailer", text: $autoCommitTrailer, prompt: Text(AutoCommit.defaultTrailer))
+                    .disabled(!autoCommit)
+                Text("After a run that finished, the files its edits changed are committed, with your request as the "
+                     + "message and this trailer ({model} is the model). Only those files: what you staged stays staged, "
+                     + "and files changed by commands aren't included. A file that already had changes of yours before "
+                     + "the run isn't committed; the chat says so. Off by default. kurtkode --auto-commit turns it on for "
+                     + "the command line.").font(.caption).foregroundStyle(.secondary)
             }
             Section("Models") {
                 DefaultModelPicker()
@@ -117,7 +131,11 @@ struct GenerationSettings: View {
 struct SandboxSettings: View {
     @AppStorage(Pref.sandboxUse) private var use = SandboxUse.fullAuto.rawValue
     @AppStorage(Pref.sandboxNetwork) private var network = false
+    @AppStorage(Pref.sandboxLocalhost) private var localhost = false
     @AppStorage(Pref.sandboxWritable) private var writable = ""
+    @AppStorage(Pref.readOnlyWithoutAsking) private var readOnlyWithoutAsking = true
+    @AppStorage(Pref.testsWithoutAsking) private var testsWithoutAsking = true
+    @AppStorage(Pref.sandboxedWithoutAsking) private var sandboxedWithoutAsking = false
 
     var body: some View {
         Form {
@@ -126,11 +144,15 @@ struct SandboxSettings: View {
                     ForEach(SandboxUse.allCases, id: \.self) { Text($0.displayName).tag($0.rawValue) }
                 }
                 Toggle("Allow network access", isOn: $network)
+                Toggle("Allow this Mac's network (localhost)", isOn: $localhost)
+                    .disabled(network)
             } footer: {
                 Text(SandboxPolicy.isAvailable
                      ? "Sandboxed commands can read everything, but write only inside the project, the temp directories, "
                        + "and the directories below. The project's .git/hooks and .git/config stay read-only. Without "
-                       + "network, package installs and downloads fail. Changes apply to the next reply."
+                       + "network, package installs and downloads fail. Localhost lets them run and reach dev servers and "
+                       + "check pages in a browser, and also reach every other service on this Mac (databases, Docker's TCP "
+                       + "port), so turn it on only if none of those would let a command out. Changes apply to the next reply."
                      : "sandbox-exec isn't available on this Mac, so commands run without a sandbox.")
                     .foregroundStyle(.secondary)
             }
@@ -138,6 +160,32 @@ struct SandboxSettings: View {
                 TextEditor(text: $writable)
                     .font(.body.monospaced())
                     .frame(minHeight: 60)
+            }
+            Section {
+                Toggle("Run commands that only read without asking", isOn: $readOnlyWithoutAsking)
+                    .disabled(!SandboxPolicy.isAvailable)
+            } footer: {
+                Text("In Ask and Accept Edits, commands like ls, git status, git diff, grep and cat run without an approval, "
+                     + "as in Plan mode. They run in a sandbox where the project is read-only, and without variables earlier "
+                     + "commands exported; files withheld from remote models stay unreadable to them. Deny and ask rules, hooks "
+                     + "and the destructive-command check still come first, and with Read deny rules they're asked about. "
+                     + "Anything that writes, runs a program or chains a command that isn't read-only is asked about as before.")
+                    .foregroundStyle(.secondary)
+            }
+            Section {
+                Toggle("Run the project's tests without asking", isOn: $testsWithoutAsking)
+                    .disabled(!SandboxPolicy.isAvailable || use == SandboxUse.never.rawValue)
+                Toggle("Run all commands in the sandbox without asking", isOn: $sandboxedWithoutAsking)
+                    .disabled(!SandboxPolicy.isAvailable || use == SandboxUse.never.rawValue)
+            } footer: {
+                Text("In Ask and Accept Edits. Tests (pytest, swift test, npm test, cargo test, go test, make test, the "
+                     + "project's testCommand…) run in the sandbox Full Auto uses, with the settings above. They run the "
+                     + "project's code, as any test does. The second switch does the same for every command, as Full Auto "
+                     + "does: commands that reach outside the sandbox (open, osascript, launchctl, kill, sudo…) are still "
+                     + "asked about, but code a command runs can reach macOS services too, so turn it on only if you'd "
+                     + "trust Full Auto here. Rules, hooks and the destructive-command check come first. With the sandbox "
+                     + "set to Never, neither applies.")
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -200,6 +248,9 @@ struct EndpointSettings: View {
                     Menu {
                         Section("Services") {
                             ForEach(EndpointPreset.remote) { p in Button(p.name) { add(p) } }
+                            if !app.endpoints.contains(where: { $0.kind == .chatgpt }) {
+                                Button("ChatGPT Plan (Continue with ChatGPT)") { addChatGPT() }
+                            }
                         }
                         Section("Servers on this Mac or network") {
                             ForEach(EndpointPreset.local) { p in Button(p.name) { add(p) } }
@@ -218,7 +269,9 @@ struct EndpointSettings: View {
             }
             .frame(width: 190)
             Divider()
-            if let id = selection, let current = app.endpoints.first(where: { $0.id == id }) {
+            if let id = selection, let current = app.endpoints.first(where: { $0.id == id }), current.kind == .chatgpt {
+                ChatGPTPlanPanel(endpoint: current).id(id)
+            } else if let id = selection, let current = app.endpoints.first(where: { $0.id == id }) {
                 // By id, not a captured index: a save can merge in or drop endpoints another process changed.
                 EndpointEditor(endpoint: Binding(get: { app.endpoints.first { $0.id == id } ?? current },
                                                  set: { e in
@@ -285,8 +338,24 @@ struct EndpointSettings: View {
         selection = endpoint.id
     }
 
+    /// The ChatGPT plan's endpoint, signed in from its own panel (the browser does the rest).
+    private func addChatGPT() {
+        let e = Endpoint(name: "ChatGPT", kind: .chatgpt, baseURL: ChatGPTPlan.baseURL)
+        app.endpoints.append(e)
+        app.saveEndpoints()
+        notes[e.id] = "Continue with ChatGPT to sign in."
+        selection = e.id
+    }
+
     private func remove() {
         guard let id = selection, id != Endpoint.localLMStudio.id else { return }
+        // A ChatGPT sign-in is ended at OpenAI, not only forgotten here.
+        if app.endpoints.first(where: { $0.id == id })?.kind == .chatgpt {
+            Task {
+                await ChatGPTPlan.signOut(account: id.uuidString, store: ChatGPTPlan.defaultStore)
+                ChatGPTPlan.defaultStore.remove(id.uuidString)
+            }
+        }
         app.endpoints.removeAll { $0.id == id }
         app.keychain.removeAPIKey(for: id)
         app.saveEndpoints()
@@ -629,8 +698,48 @@ struct WebSearchSettings: View {
             Toggle("Let Claude and Gemini search the web", isOn: $webSearch)
             Text("Their servers run the searches (Anthropic's web search tool, Google Search grounding) and the replies cite "
                  + "what they found; the Steps tab shows each search. Billed per search on top of tokens: Claude $10 per "
-                 + "1,000 searches (in the cost estimate, up to 5 per reply); Google bills grounding separately. Local "
-                 + "models have no web search.").font(.caption).foregroundStyle(.secondary)
+                 + "1,000 searches (in the cost estimate, up to 5 per reply); Google bills grounding separately. Other "
+                 + "models search with the service below, when one is set up.").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// `web_search` for the other models (U1): Brave's Search API with the user's key.
+struct SearchBackendSettings: View {
+    @AppStorage(Pref.searchBackend) private var backend = ""
+    @State private var key = ""
+    @State private var problem: String?
+
+    var body: some View {
+        Section("Web search for other models") {
+            if backend == "brave" {
+                LabeledContent("Brave Search", value: "key saved")
+                Button("Forget the Key") {
+                    WebSearchTool.keys.removeSecret(account: WebSearchTool.braveAccount)
+                    backend = ""
+                }
+            } else {
+                SecureField("Brave Search API key", text: $key)
+                Button("Save Key") { save() }
+                    .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if let problem { Text(problem).font(.caption).foregroundStyle(.red) }
+            Text("Models without their provider's own search (local models, OpenRouter and other servers, and Claude, Gemini "
+                 + "or ChatGPT when the switch above is off) get a web_search tool backed by Brave's Search API, asked about "
+                 + "like a web fetch. Brave bills per search (about $5 per 1,000, with $5 of credit a month); each search "
+                 + "shows in the cost report. Keys are at api-dashboard.search.brave.com; yours is kept in the Keychain. "
+                 + "Changes apply from the next run.").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func save() {
+        do {
+            try WebSearchTool.keys.setSecret(key, account: WebSearchTool.braveAccount)
+            backend = "brave"
+            key = ""
+            problem = nil
+        } catch {
+            problem = "Couldn't save the key: \(error.localizedDescription)"
         }
     }
 }
@@ -709,6 +818,7 @@ struct PrivacySettings: View {
 /// Limits on what runs and sessions spend on paid models.
 struct SpendingSettings: View {
     @AppStorage(Pref.runCostLimit) private var runLimit = 2.0
+    @AppStorage(RunSettings.Key.researchCostLimit) private var researchLimit = ResearchRun.defaultLimit
     @AppStorage(Pref.sessionCostLimit) private var sessionLimit = 0.0
     @AppStorage(RunSettings.Key.dailyCostLimit) private var dailyLimit = 0.0
     @AppStorage(RunSettings.Key.projectCostLimit) private var projectLimit = 0.0
@@ -717,6 +827,7 @@ struct SpendingSettings: View {
     var body: some View {
         Section("Spending") {
             TextField("Pause a run after spending ($)", value: $runLimit, format: .number.precision(.fractionLength(2)))
+            TextField("Stop a research run after spending ($)", value: $researchLimit, format: .number.precision(.fractionLength(2)))
             TextField("Stop a session after spending ($)", value: $sessionLimit, format: .number.precision(.fractionLength(2)))
             TextField("Stop all sessions after spending, a day ($)", value: $dailyLimit, format: .number.precision(.fractionLength(2)))
             TextField("Stop a project's sessions after spending, a day ($)", value: $projectLimit, format: .number.precision(.fractionLength(2)))
@@ -724,7 +835,9 @@ struct SpendingSettings: View {
                  + "summaries count. A run that reaches its limit pauses before its next request (Continue allows another "
                  + "run's worth); a session that reaches its limit stops until the limit is raised; the daily limits count every "
                  + "session (or the project's) since midnight on this Mac, and reset the next day. Local models cost nothing; "
-                 + "a remote model with no known price counts toward the limits at $3/$15 per million tokens.")
+                 + "a remote model with no known price counts toward the limits at $3/$15 per million tokens. A research run "
+                 + "(/research) has its own limit instead of the run's, its searches included; at it the searchers stop and "
+                 + "the report is written from what they found, marked as cut short.")
                 .font(.caption).foregroundStyle(.secondary)
             TextField("Your time is worth ($ an hour)", value: $hourly, format: .number.precision(.fractionLength(0)))
             Text("Shown only: the Spending window and kurtkode cost report add what waiting for the runs cost at this rate, "
@@ -786,9 +899,24 @@ struct SummarizerPicker: View {
 struct MCPSettings: View {
     @Environment(AppModel.self) private var app
     @State private var project: String?
+    @AppStorage(RunSettings.Key.mcpToolMode) private var toolMode = MCPToolMode.automatic.rawValue
 
     var body: some View {
         Form {
+            Section {
+                Picker("Offer MCP tools", selection: $toolMode) {
+                    Text("Automatically").tag(MCPToolMode.automatic.rawValue)
+                    Text("Each by name").tag(MCPToolMode.native.rawValue)
+                    Text("Through search").tag(MCPToolMode.deferred.rawValue)
+                }
+            } footer: {
+                Text("Through search, the model gets two tools, mcp_search and mcp_call, in place of every server's tools, and a "
+                     + "list of the tools' names. The tool list then stays the same while servers start and stop, so the prompt "
+                     + "cache holds. Automatically does this once the servers' tools pass \(MCPOffer.threshold.formatted()) "
+                     + "tokens, and keeps doing it for the rest of that chat. A call through mcp_call asks and follows your rules "
+                     + "as the tool itself would.")
+                    .foregroundStyle(.secondary)
+            }
             Section {
                 HStack {
                     Button("Edit My Servers…") { open(MCPConfigFile.userFile()) }
@@ -805,7 +933,7 @@ struct MCPSettings: View {
                 }
             } footer: {
                 Text("Same format as Claude Code: {\"mcpServers\": {\"name\": {\"command\": \"npx\", \"args\": [...], \"env\": {...}}}}, "
-                     + "or {\"type\": \"http\", \"url\": \"https://…/mcp\"} for a remote server (Set Token… for its token). "
+                     + "or {\"type\": \"http\", \"url\": \"https://…/mcp\"} for a remote server (Sign In… if it uses OAuth, else Set Token… for its token). "
                      + "Your servers run in every project; a project's .mcp.json servers ask once before they start. "
                      + "Their tools ask before each call unless the mode is Full Auto, and servers run outside the sandbox. "
                      + "Hooks (settings.json, Claude Code's format: PreToolUse, PostToolUse, UserPromptSubmit, Stop) run your "
@@ -854,6 +982,12 @@ private struct MCPServerRow: View {
     @State private var settingToken = false
     @State private var token = ""
     @State private var tokenError: String?
+    @State private var signedIn = false
+    @State private var signingIn: Task<Void, Never>?
+    @State private var signInURL: URL?
+    @State private var askingSecret = false
+    @State private var clientSecret = ""
+    @State private var signInNote: String?
 
     private var account: String? {
         status.entry.config.url.map { KeychainStore.mcpAccount(server: status.entry.name, url: $0) }
@@ -875,10 +1009,28 @@ private struct MCPServerRow: View {
                         Task { await app.restartMCP(workspace, status.entry.name) }
                     }
                 }
+                if status.entry.config.isHTTP, status.state != .needsApproval {
+                    if signingIn != nil {
+                        Button("Cancel Sign-In") { signingIn?.cancel() }
+                    } else if signedIn {
+                        Button("Sign Out") {
+                            Task {
+                                signInNote = await app.logoutMCP(workspace, status.entry.name)
+                                signedIn = await app.isSignedInMCP(workspace, status.entry.name)
+                            }
+                        }
+                        .help("Deletes the server's sign-in from the Keychain")
+                    } else {
+                        Button("Sign In…") {
+                            if status.entry.config.oauth?.clientId != nil { clientSecret = ""; askingSecret = true } else { signIn(secret: nil) }
+                        }
+                        .help("Signs in to the server in your browser (OAuth), and keeps the sign-in in the Keychain")
+                    }
+                }
                 switch status.state {
                 case .needsApproval:
                     Button("Start") { Task { try? await app.approveMCP(workspace, status.entry.name) } }
-                case .ready, .failed:
+                case .ready, .failed, .needsLogin:
                     Button("Restart") { Task { await app.restartMCP(workspace, status.entry.name) } }
                 default:
                     EmptyView()
@@ -893,6 +1045,17 @@ private struct MCPServerRow: View {
             Text(stateText).font(.caption).foregroundStyle(stateColor).textSelection(.enabled)
                 .sheet(isPresented: $settingToken) { tokenSheet }
             if let tokenError { Text(tokenError).font(.caption).foregroundStyle(.red) }
+            if signingIn != nil {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Waiting for the sign-in in your browser…").font(.caption)
+                    if let signInURL { Link("Open it again", destination: signInURL).font(.caption) }
+                }
+            }
+            if let signInNote { Text(signInNote).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+            Color.clear.frame(height: 0)
+                .sheet(isPresented: $askingSecret) { secretSheet }
+                .task(id: status) { signedIn = await app.isSignedInMCP(workspace, status.entry.name) }
             if !status.toolNames.isEmpty {
                 DisclosureGroup("\(status.toolNames.count) tools", isExpanded: $showTools) {
                     Text(status.toolNames.joined(separator: ", ")).font(.caption.monospaced()).textSelection(.enabled)
@@ -900,6 +1063,53 @@ private struct MCPServerRow: View {
                 .font(.caption)
             }
         }
+    }
+
+    /// Signs in in the browser; the row shows the wait, the URL, and how it ended.
+    private func signIn(secret: String?) {
+        signInNote = nil
+        signInURL = nil
+        let name = status.entry.name
+        signingIn = Task {
+            do {
+                try await app.loginMCP(workspace, name, clientSecret: secret) { line in
+                    if let u = line.split(separator: "\n").last.flatMap({ URL(string: String($0)) }), u.scheme?.hasPrefix("http") == true {
+                        Task { @MainActor in signInURL = u }
+                    }
+                }
+                signInNote = "Signed in to \(name)."
+            } catch is CancellationError {
+                signInNote = "Sign-in cancelled."
+            } catch {
+                signInNote = "Not signed in: \(error.localizedDescription)"
+            }
+            signedIn = await app.isSignedInMCP(workspace, name)
+            signingIn = nil
+        }
+    }
+
+    /// The registered app's client secret, when the config names a client id: asked for at each sign-in, kept with the
+    /// sign-in in the Keychain. Empty: the app has none (a public client).
+    private var secretSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Sign in to \(status.entry.name)").font(.headline)
+            Text("The server's config names the app \(status.entry.config.oauth?.clientId ?? ""). If that app has a client secret, "
+                 + "enter it; it's kept in your Keychain with the sign-in. Leave it empty if the app has none.")
+                .font(.callout).foregroundStyle(.secondary).frame(width: 380, alignment: .leading)
+            SecureField("Client secret (optional)", text: $clientSecret).textFieldStyle(.roundedBorder).frame(width: 380)
+            HStack {
+                Spacer()
+                Button("Cancel") { askingSecret = false }
+                Button("Sign In") {
+                    let s = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+                    clientSecret = ""
+                    askingSecret = false
+                    signIn(secret: s.isEmpty ? nil : s)
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
     }
 
     /// Asks for the token and keeps it in the Keychain (never in a config file), then reconnects.
@@ -936,16 +1146,23 @@ private struct MCPServerRow: View {
         case .starting: "Starting…"
         case .ready: "Running" + (status.serverInfo.map { " (\($0))" } ?? "") + "."
         case .failed(let why): why
+        case .needsLogin(let why): why
         }
     }
 
-    private var stateColor: Color { if case .failed = status.state { .red } else { .secondary } }
+    private var stateColor: Color {
+        switch status.state {
+        case .failed: .red
+        case .needsLogin: .orange
+        default: .secondary
+        }
+    }
 
     private var color: Color {
         switch status.state {
         case .ready: .green
         case .starting: .yellow
-        case .needsApproval: .orange
+        case .needsApproval, .needsLogin: .orange
         case .failed: .red
         case .disabled: .secondary.opacity(0.4)
         }

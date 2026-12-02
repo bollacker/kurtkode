@@ -8,6 +8,8 @@ public enum WireAPI: String, Codable, Sendable {
     case anthropic
     /// Google's Gemini API (`generateContent`).
     case gemini
+    /// OpenAI's Responses API, stateless (`ResponsesWire`): the ChatGPT plan's route.
+    case responses
 }
 
 /// An assistant reply's content exactly as a native API returned it (Anthropic content blocks, Gemini parts), kept so
@@ -327,6 +329,18 @@ public struct ToolDefinition: Sendable, Hashable {
     }
 }
 
+/// The ChatGPT plan's `x-codex-turn-state`: the server gives it on a turn's first response, and every later request of
+/// that turn sends it back, which keeps the turn on the machines that hold its prompt cache (Codex's contract: per
+/// turn, never carried into the next one). One per run of the agent loop.
+public final class TurnState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var token: String?
+    public init() {}
+    public var value: String? { lock.withLock { token } }
+    /// Keeps the first token a turn is given.
+    func received(_ t: String) { lock.withLock { if token == nil { token = t } } }
+}
+
 public struct ChatRequest: Sendable {
     public var model: String
     public var messages: [ChatMessage]
@@ -361,6 +375,13 @@ public struct ChatRequest: Sendable {
     /// A request nothing will repeat (a title, a commit message, a grade): where writing the cache costs extra (Anthropic;
     /// OpenAI from GPT-5.6, `WireFormat.billsCacheWrites`) it asks for no cache.
     public var oneOff = false
+    /// The ChatGPT plan's sticky-routing token for this turn (`TurnState`); nil sends none.
+    public var turnState: TurnState?
+    /// A cache breakpoint after this many messages past the system prompt (Anthropic): where the model's own last
+    /// request ended, so a model that comes back after another one's long stretch reads its cache. The server looks for
+    /// an earlier entry only a short way back from a breakpoint (about 20 blocks; returns after 18 new messages missed
+    /// in the I8 pilot). Nil: only the automatic breakpoint at the end.
+    public var cacheMark: Int?
 
     public init(model: String, messages: [ChatMessage], tools: [ToolDefinition] = [],
                 maxTokens: Int, temperature: Double? = nil, sendReasoning: Bool = false, sendImages: Bool = false) {

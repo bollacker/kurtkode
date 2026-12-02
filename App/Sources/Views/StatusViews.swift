@@ -45,6 +45,9 @@ struct ModelPicker: View {
                 // Reloading unloads it first, which would end a reply being generated on it (here or in another chat).
                 .disabled(app.modelsInUse(on: e.id).contains(controller.session.model))
             }
+            if controller.endpoint?.kind == .chatgpt {
+                Button("Manage ChatGPT Plan Usage…") { NSWorkspace.shared.open(ChatGPTPlan.manageUsageURL) }
+            }
             Button("Refresh Models") { Task { for e in app.endpoints { await app.refreshModels(e.id) } } }
             Button("Manage Models…") { openWindow(id: "models") }
         } label: {
@@ -198,7 +201,7 @@ struct ProfileEditor: View {
 
     /// The levels the model's API takes; a saved level from elsewhere stays listed.
     private var reasoningLevels: [String] {
-        let api = app.endpoint(profile.endpointID)?.kind.api ?? .openai
+        let api = app.endpoint(profile.endpointID)?.api ?? .openai
         var levels = Replay.effortLevels(api: api, model: profile.model)
         if let r = profile.reasoning, !levels.contains(r) { levels.append(r) }
         return levels

@@ -163,17 +163,7 @@ public struct WebFetchTool: Tool {
         let status = (response as? HTTPURLResponse)?.statusCode ?? 200
         if let note = redirected() { return note }
         guard (200..<300).contains(status) else { throw ToolFailure("\(url.host() ?? "the server") answered HTTP \(status)") }
-        let type = response.mimeType?.lowercased() ?? ""
-        var body: String
-        if type == "application/pdf" || data.starts(with: Array("%PDF".utf8)) {
-            body = try PDFText.extract(data, pages: nil).text
-        } else if type.contains("html") || (type.isEmpty && String(decoding: data.prefix(512), as: UTF8.self).lowercased().contains("<html")) {
-            body = HTMLText.markdown(String(decoding: data, as: UTF8.self), base: response.url ?? url)
-        } else if type.isEmpty || type.hasPrefix("text/") || type.contains("json") || type.contains("xml") || type.contains("yaml") || type.contains("javascript") {
-            body = String(decoding: data, as: UTF8.self)
-        } else {
-            throw ToolFailure("\(url.absoluteString) is \(type), not text")
-        }
+        var body = try Self.text(data, response: response, url: url)
         let start = max(0, args.int("start") ?? 0)
         let all = body.count
         if start >= all, all > 0 { throw ToolFailure("start \(start) is past the end (\(all) characters)") }
@@ -186,6 +176,21 @@ public struct WebFetchTool: Tool {
         let more = end < all ? "\n\n[Page cut at character \(end) of \(all): call again with start \(end) for more.]" : ""
         return ToolOutput(text: lead + shown + more + (cut ? "\n\n[The download stopped at \(Self.maxBytes / 1_000_000) MB.]" : ""),
                           truncated: end < all || cut, display: shown)
+    }
+}
+
+extension WebFetchTool {
+    /// A downloaded page as text: a PDF's text, an HTML page as Markdown (`HTMLText`), text formats as they are.
+    static func text(_ data: Data, response: URLResponse, url: URL) throws -> String {
+        let type = response.mimeType?.lowercased() ?? ""
+        if type == "application/pdf" || data.starts(with: Array("%PDF".utf8)) {
+            return try PDFText.extract(data, pages: nil).text
+        } else if type.contains("html") || (type.isEmpty && String(decoding: data.prefix(512), as: UTF8.self).lowercased().contains("<html")) {
+            return HTMLText.markdown(String(decoding: data, as: UTF8.self), base: response.url ?? url)
+        } else if type.isEmpty || type.hasPrefix("text/") || type.contains("json") || type.contains("xml") || type.contains("yaml") || type.contains("javascript") {
+            return String(decoding: data, as: UTF8.self)
+        }
+        throw ToolFailure("\(url.absoluteString) is \(type), not text")
     }
 }
 

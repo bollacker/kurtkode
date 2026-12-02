@@ -8,6 +8,10 @@ public struct AgentConfig: Sendable {
     public var limits: TurnLimits
     public var maxToolOutputBytes: Int
     public var policy: PermissionPolicy
+    /// For a subagent: the top run's rules, which grow as any card (a sibling's too) gets an "always allow".
+    var sharedRules: RunMode?
+    /// Saves an "always allow" for later sessions, when the card's "Always, and save" is chosen; nil: not offered.
+    public var ruleSaver: RuleSaver?
     /// Asks the user. Required for any call the policy doesn't allow outright; without it those are denied.
     public var approve: (@Sendable (ApprovalRequest) async -> ApprovalDecision)?
     /// Called with the files a write tool is about to change, before it runs (for undo).
@@ -52,7 +56,8 @@ public struct AgentConfig: Sendable {
     /// its cache lost over the pause between turns (`CacheLedger`).
     public var previousReply: CostEntry?
     /// Sent as the requests' `cacheKey` (OpenAI's `prompt_cache_key`, OpenRouter's `session_id`): the session's id, or
-    /// a subagent kind's under it. Nil sends none.
+    /// a subagent kind's under it; OpenAI's models send one taken from the prompt instead
+    /// (`ChatClient.sharesCacheAcrossRuns`). Nil sends none.
     public var cacheKey: String?
     /// Limits for a subagent whose model is on Anthropic's or Google's API (`RunSettings.nativeLimits`); nil: `limits`.
     public var nativeLimits: TurnLimits?
@@ -60,6 +65,16 @@ public struct AgentConfig: Sendable {
     public var permissionRules = PermissionRules()
     /// Ask before destructive commands in every mode (`DangerousCommands`; `RunSettings.guardDangerous`).
     public var guardDangerous = true
+    /// In Ask and Accept Edits, run commands that only read without asking, as Plan mode does (U0;
+    /// `RunSettings.readOnlyWithoutAsking`). They run in Plan mode's sandbox and clean shell.
+    public var readOnlyWithoutAsking = true
+    /// In Ask and Accept Edits, run the project's tests without asking (`TestRunners`), in the sandbox Full Auto would
+    /// use (`RunSettings.testsWithoutAsking`). Only where there is that sandbox.
+    public var testsWithoutAsking = true
+    /// In Ask and Accept Edits, run every command without asking in the sandbox Full Auto would use, as Full Auto does
+    /// (`RunSettings.sandboxedWithoutAsking`); off by default. Dangerous commands, rules that ask, repeats, and commands
+    /// that act on the Mac outside the sandbox (`SandboxedCommands`) still ask.
+    public var sandboxedWithoutAsking = false
     /// Offer Claude's and Gemini's own web search (`RunSettings.webSearch`).
     public var webSearch = false
     /// OpenRouter's `reasoning` object for each turn (the eval's "reasoning off" configurations); nil: not sent.
@@ -70,6 +85,8 @@ public struct AgentConfig: Sendable {
     public var withheldFromRemote: [String] = []
     /// Counts what the run and its subagents spend, against the user's limits (shared with subagent runs).
     public var costMeter: CostMeter?
+    /// A research run's question, report, limit and searcher cap (U2); nil for other runs, and for its subagents.
+    public var research: ResearchRun?
     /// The agent run these requests belong to, for their cost entries (`AgentEvent.cost`).
     public var costScope: CostScope?
     /// Waits between tries for a reply's OpenRouter generation record, at the end of the run (it can lag the reply).
@@ -119,6 +136,13 @@ public struct AgentConfig: Sendable {
     public var wireLog: WireLog?
     /// Where a turn goes when the server dropped the model's tool call and no other provider could take it.
     public var fallback: FallbackModel?
+    /// Where the rest of the run goes when the ChatGPT plan's limit is reached (CACHING_PLAN.md decision 3: the next
+    /// pool model, at its price, within the run's dollar limit, said so). Nil: the run stops with the plan's notice.
+    public var planLimitFallback: FallbackModel?
+    /// The cheaper model that takes some of the run's steps on the same conversation, and which steps (I8_ROUTING_PLAN.md).
+    /// Nil or `.off`: every step on the main model.
+    public var worker: WorkerModel?
+    public var routing = StepRouting.off
     /// A main run's snapshots of the project's files, at its start and end (C1); nil: none (subagents, chats).
     public var snapshots: RunSnapshots?
 
@@ -278,6 +302,19 @@ public enum AgentLoop {
         // The mode, sandbox and rules as the loop leaves them: an approved plan or an "always allow" during the run
         // changes what the end-of-run suite may do (it used to be authorized with the run's starting policy).
         let runMode = RunMode(policy: config.policy, sandbox: config.sandbox)
+        // A research run's running total (U2), each time it passes another tenth of its limit.
+        let ticker = config.research.flatMap { research in
+            config.costMeter.map { meter in
+                Task {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(1))
+                        guard !Task.isCancelled else { break }
+                        if let note = research.state.progressNote(spent: meter.run, limit: research.limit) { await emit(.status(note)) }
+                    }
+                }
+            }
+        }
+        defer { ticker?.cancel() }
         await runLoop(client: client, model: model, systemPrompt: systemPrompt, history: history, config: config,
                       workspace: workspace, runMode: runMode) { event in
             tracker.observe(event)
@@ -396,9 +433,13 @@ public enum AgentLoop {
         if !config.skills.isEmpty { available.append(SkillTool(skills: config.skills)) }
         if config.askUser != nil { available.append(AskUserTool()) }
         if config.presentPlan != nil { available.append(PresentPlanTool()) }
+        let worker = config.routing == .off ? nil : config.worker
+        var router = StepRouter(policy: worker == nil ? .off : config.routing)
+        if worker != nil, config.routing == .handOff { available += [HandOffTool(), HandBackTool()] }
         if config.memoryHome != nil { available.append(RememberTool()) }
         // Subfolders' instruction files go out with the first result that touches their folder (B6).
         let nested = workspace.map { NestedInstructions(root: $0.root, history: history) }
+        let checkTally = EditCheckTally()
         if available.contains(where: { $0.name == "bash" }) { available += BackgroundTools.all }
         // The session's subagent runs, for the parent's ratings of them (`rate_task`).
         let taskRuns = TaskRuns()
@@ -432,8 +473,16 @@ public enum AgentLoop {
                 await rate(ref, verdict, checked, issues, note)
             })
             available.append(TaskTool(agents: setup.agents, templates: templates) { agent, title, prompt, context, inBackground, isolated, card in
+                // A research run's searchers are capped (U2).
+                if let research = parentAtStart.research, agent.name == AgentDefinition.searcher.name,
+                   !research.state.admitSearcher(cap: research.searchers) {
+                    return .error("not run: this research run allows \(research.searchers) searcher\(research.searchers == 1 ? "" : "s"), "
+                        + "and they have all been started. Work with their findings: fill a gap yourself with web_search, or write the report.")
+                }
                 // The parent's mode now: an approved plan changes it mid-run, and subagents follow.
-                let parent = runMode.applied(to: parentAtStart)
+                // Subagents running side by side (a research run's searchers) see each other's "always allow" as it
+                // is given, not only the rules from when they started: every card's rule reaches the top run's.
+                let parent = { var p = runMode.applied(to: parentAtStart); p.sharedRules = parentAtStart.sharedRules ?? runMode; return p }()
                 guard inBackground else {
                     return await runSubagent(agent, title: title, prompt: prompt, context: context, setup: setup, parent: parent,
                                              client: client, model: model, workspace: workspace, emit: emit,
@@ -488,7 +537,7 @@ public enum AgentLoop {
             await emit(.modeChanged(mode))
             guard let sandbox else { return "" }
             return " Commands run in a sandbox: they can write only inside the project and temp directories"
-                + (sandbox.allowNetwork ? "." : ", and have no network.")
+                + sandbox.networkClause("have")
         }
         let shell = config.shell ?? workspace.map { ShellState(cwd: $0.root) }
         // Background subagent runs started in this run; whatever is still going when it ends is stopped.
@@ -514,23 +563,34 @@ public enum AgentLoop {
         let scope = config.costScope ?? CostScope(run: nil, agent: "main")
         /// The run's last kept reply's cost, to notice a lost prompt cache (`CacheWatch`), once a run.
         var lastKept: CostEntry? = config.previousReply
+        /// The ChatGPT plan's turn-state token: one per run, which is one turn (`TurnState`).
+        let turnState = TurnState()
         var cacheNoted = false
         /// What happened to the history since `lastKept`, and whether each pending request's history extended its
         /// (`PromptPrint`), for naming a cache miss.
         var changesSinceKept = CacheLedger.Changes()
+        /// The same for the worker model, whose cache is its own.
+        var lastKeptWorker: CostEntry?
+        var changesSinceKeptWorker = CacheLedger.Changes()
         var extendsKept: [UUID: Bool] = [:]
         func flushCosts(retried: Set<UUID> = [], nudged: UUID? = nil) async {
             for var e in pendingCosts {
-                if retried.contains(e.reply) { e.purpose = .retryAttempt } else if e.reply == nudged { e.purpose = .nudgedReply }
-                // The main model's own replies only: a fallback model's or a retried one's cache is another.
-                let kept = e.purpose == .reply || e.purpose == .nudgedReply
-                if kept, let p = lastKept {
-                    var changes = changesSinceKept
+                let onWorker = e.purpose == .workerReply
+                if retried.contains(e.reply) { e.purpose = .retryAttempt } else if e.reply == nudged, !onWorker { e.purpose = .nudgedReply }
+                // The main model's and the worker's own replies only: a fallback model's or a retried one's cache is another.
+                let kept = e.purpose == .reply || e.purpose == .nudgedReply || e.purpose == .workerReply
+                if kept, let p = onWorker ? lastKeptWorker : lastKept {
+                    var changes = onWorker ? changesSinceKeptWorker : changesSinceKept
                     changes.extends = extendsKept[e.id]
                     e.cacheMiss = CacheLedger.classify(previous: p, current: e, changes: changes)
                 }
                 await emit(.cost(e))
                 guard kept else { continue }
+                if onWorker {
+                    lastKeptWorker = e
+                    changesSinceKeptWorker = CacheLedger.Changes()
+                    continue
+                }
                 if !cacheNoted, let note = CacheWatch.check(previous: lastKept, current: e) {
                     cacheNoted = true
                     await emit(.status(note))
@@ -557,7 +617,9 @@ public enum AgentLoop {
             let plan = Compactor.plan(body: body, baseSystem: baseSystem, facts: facts.isEmpty ? nil : facts,
                                       previousSummaryBytes: lastSummaryBytes, tools: definitions, budget: budget,
                                       estimator: estimator)
-            guard plan.index > 0, plan.predictedTokens <= before - minimumSaving else {
+            // A handoff (U14) keeps nothing of the conversation: the files it names stand in for the recent messages.
+            let handoff = budget.style == .handoff
+            guard handoff ? !body.isEmpty : plan.index > 0, handoff || plan.predictedTokens <= before - minimumSaving else {
                 if !skipNoted {
                     compactionNote = "Didn't compact: a summary would leave about \(plan.predictedTokens) of \(before) "
                         + "tokens; trimming older tool outputs instead."
@@ -580,20 +642,23 @@ public enum AgentLoop {
                                                           costs: CostSink(scope: scope, endpointID: s == nil ? config.endpointID : s?.endpointID,
                                                                           emit: { await emit(.cost($0)) }),
                                                           wire: config.wireLog, recorded: recorded,
-                                                          words: Compactor.summaryWords(limit: budget.limit)) else {
+                                                          words: Compactor.summaryWords(limit: budget.limit), style: budget.style) else {
                 if !Task.isCancelled { compactionNote = "Didn't compact: no usable summary came back; trimming older tool outputs instead." }
                 return false
             }
-            let (index, continuation) = (plan.index, plan.continuation)
+            let (index, continuation) = handoff ? (body.count, true) : (plan.index, plan.continuation)
             // Answered outputs in the kept part are trimmed; the results after the model's latest reply go on whole, since
             // it hasn't read them yet (trimmed, a big read was cut before it was ever seen, and read again after).
             var kept = Compactor.trimAnswered(Array(body[index...]), maxToolBytes: 4000)
-            if continuation { kept.insert(.user(Compactor.continuationText), at: 0) }
+            let continuationText = handoff
+                ? Compactor.handoffContinuation(summary, root: workspace?.root, maxBytes: Int(Double(budget.keepBudget) * estimator.bytesPerToken))
+                : Compactor.continuationText
+            if continuation { kept.insert(.user(continuationText), at: 0) }
             // The store trims the same way on reload: through the last kept message before the latest reply, if any.
             let unseen = body.lastIndex(where: { $0.role == .assistant }) ?? body.count
             let trimmedThrough = body[index..<max(index, unseen)].last(where: { stored.contains($0.id) })?.id
             var compaction = Compaction(summary: summary, lastSummarizedID: lastSummarizedID ?? UUID(),
-                                        continuation: continuation ? Compactor.continuationText : nil,
+                                        continuation: continuation ? continuationText : nil,
                                         lastKeptID: trimmedThrough,
                                         tokensBefore: before, tokensAfter: 0, facts: facts.isEmpty ? nil : facts)
             let newSystem = baseSystem + (baseSystem.isEmpty ? "" : "\n\n") + Compaction.systemSection(compaction.modelText)
@@ -616,6 +681,7 @@ public enum AgentLoop {
             seen.removeAll()                    // the results are summarized away: reading again is legitimate
             hasSummary = true
             changesSinceKept.compacted = true
+            changesSinceKeptWorker.compacted = true
             lastSummaryBytes = summary.utf8.count
             compactionNote = nil
             skipNoted = false
@@ -730,12 +796,15 @@ public enum AgentLoop {
         }
 
         /// One model turn on the main model (or `alt`), with the reply repaired: tool names with text glued on,
-        /// calls written as text.
-        func turn(on alt: FallbackModel?) async -> ChatMessage {
+        /// calls written as text. `routed`: `alt` is the worker, given this step for this reason; it gets its own
+        /// reasoning setting and prompt print, as the main model does.
+        func turn(on alt: FallbackModel?, routed: String? = nil) async -> ChatMessage {
+            let onWorker = routed != nil
             let shape = alt?.historyShape ?? config.historyShape
             let shaped = HistoryShaper.shape(messages, for: shape)
             var notes: [String] = []
-            if let alt { notes.append("Sent to the fallback model \(alt.model).") }
+            if let alt, let routed { notes.append("Routed to the worker model \(alt.model): \(routed).") }
+            else if let alt { notes.append("Sent to the fallback model \(alt.model).") }
             if shaped != messages { notes.append("The history was reshaped for this model's chat template.") }
             var request = ChatRequest(model: alt?.model ?? model, messages: shaped,
                                       tools: definitions, maxTokens: config.limits.maxTokens,
@@ -747,15 +816,30 @@ public enum AgentLoop {
             }
             request.cacheForAnHour = config.promptCacheHour
             request.cacheKey = config.cacheKey
+            request.turnState = turnState
             request.webSearch = config.webSearch
+            // A model whose provider searches for it doesn't also get web_search (a subagent or fallback on Claude under a
+            // local parent): Claude's own search tool has the same name.
+            if request.webSearch, (alt?.client ?? client).api != .openai {
+                request.tools.removeAll { $0.name == WebSearchTool.toolName }
+            }
             if alt == nil {
                 if let r = config.reasoning { request.reasoning = r }
                 else { ReasoningSetting.apply(config.reasoningEffort, to: &request, client: client) }
+            } else if onWorker, let alt {
+                ReasoningSetting.apply(worker?.reasoningEffort, to: &request, client: alt.client)
             }
             if alt == nil {
                 let routing = (config.providers ?? ProviderRouting()).avoiding(avoidedProviders)
                 request.provider = routing.isEmpty ? nil : routing
                 if !avoidedProviders.isEmpty { notes.append("Avoiding providers that lost a reply: \(avoidedProviders.sorted().joined(separator: ", ")).") }
+            }
+            // Each model's print against its own last kept request. With a worker, a model that comes back also marks
+            // where that request ended: after the other model's long stretch the server wouldn't look back that far.
+            let ownPrevious = (onWorker ? lastKeptWorker : lastKept)?.prompt
+            let (print, extends) = PromptPrint.of(request, ttl: request.cacheForAnHour ? "1h" : nil, previous: ownPrevious)
+            if worker != nil, alt == nil || onWorker, extends == true, let p = ownPrevious, p.messages > 0, print.messages > p.messages {
+                request.cacheMark = p.messages
             }
             let tap = config.wireLog == nil ? nil : WireTap()
             let started = Date()
@@ -764,13 +848,12 @@ public enum AgentLoop {
             }
             let usedClient = alt?.client ?? client
             let price = await PriceLookup.lookup(client: usedClient, model: CostEntry.pricedModel(reply))
-            var entry = CostEntry.make(reply: reply, purpose: alt == nil ? .reply : .fallbackReply, run: scope.run,
+            var entry = CostEntry.make(reply: reply, purpose: onWorker ? .workerReply : alt == nil ? .reply : .fallbackReply, run: scope.run,
                                        agent: scope.agent, client: usedClient,
                                        endpointID: alt == nil ? config.endpointID : alt?.endpointID, start: started, price: price)
             entry.promptMix = CostEntry.promptMix(messages, baseSystem: baseSystem, tools: definitions, earlier: earlierIDs,
                                                   promptTokens: reply.meta?.usage?.promptTokens)
-            if alt == nil {
-                let (print, extends) = PromptPrint.of(request, ttl: request.cacheForAnHour ? "1h" : nil, previous: lastKept?.prompt)
+            if alt == nil || onWorker {
                 entry.prompt = print
                 if let extends { extendsKept[entry.id] = extends }
             }
@@ -784,7 +867,9 @@ public enum AgentLoop {
             // A call whose name has text glued on (the model echoed the last tool result) is repaired to the
             // tool it ends with; any other unknown name is left for the "unknown tool" error.
             reply.toolCalls = reply.toolCalls.map { c in
-                guard tools[c.name] == nil, let fixed = TextToolCalls.repairName(c.name, known: Set(tools.keys)) else { return c }
+                // (A deferred MCP tool's own name isn't glued text: `mcp__s__read_file` isn't read_file.)
+                guard tools[c.name] == nil, !MCPCatalog.isDeferredName(c.name, offered: tools),
+                      let fixed = TextToolCalls.repairName(c.name, known: Set(tools.keys)) else { return c }
                 notes.append("Renamed the tool call \"\(c.name.prefix(80))\" to \(fixed) (text was glued onto the name).")
                 return ToolCall(id: c.id, name: fixed, arguments: c.arguments)
             }
@@ -834,7 +919,7 @@ public enum AgentLoop {
                     avoidedProviders.insert(provider)
                     earlier.append(noted(lost, "\(provider) \(what); the same request went to another provider."))
                     await emit(.retrying("\(provider) \(what). Sending it to another provider."))
-                    reply = await turn(on: nil)
+                    reply = await turn(on: continuedOn)
                     // No provider is left, or OpenRouter refused the preferences: forget them and move on. The failed
                     // request isn't a message; its wire record stays, linked from the lost reply.
                     if reply.meta?.stopReason == .failed {
@@ -857,13 +942,21 @@ public enum AgentLoop {
             return (reply, earlier)
         }
 
+        /// The model the run went on with after the ChatGPT plan's limit (`planLimitFallback`).
+        var continuedOn: FallbackModel?
+        /// This step's reply came from the worker model (`config.worker`).
+        var onWorker = false
         var overflowRetried = false
         /// Replies in a row whose last call was cut off at the output limit (its arguments incomplete).
         var cutReplies = 0
         var emptyNudges = 0
         var todoNudged = false
+        /// A research run's lead was told once that its report is missing or cites nothing checkable (U2).
+        var researchNudged = false
         /// A reply stopped for repeating itself was answered with a nudge (once a run).
         var repetitionNudged = false
+        /// Replies in a row that spent the whole output limit thinking, with no text or call, answered with a nudge.
+        var thinkingCutNudges = 0
         /// Plans given as answers in Plan mode that went to the user as plans (B1).
         var planFallbacks = 0
         var stopHookContinues = 0
@@ -884,7 +977,19 @@ public enum AgentLoop {
         for _ in 0..<config.maxSteps {
             if Task.isCancelled { await emit(.finished(.cancelled)); return }
             // Spent what Settings allows: pause before the next request, as at the step limit.
-            if let note = config.costMeter?.stopNote { await emit(.status(note)); await emit(.finished(.costLimit)); return }
+            if let note = config.costMeter?.stopNote {
+                // A research run at its own limit (D4): its lead gets a few replies to write the report from what it has.
+                if let research = config.research, let meter = config.costMeter, meter.onlyRunLimitReached,
+                   case let step = research.state.wrapUpStep(), step.allowed {
+                    if step.first {
+                        await emit(.status(note + " The searchers have stopped; the report is being written from what they found."))
+                        let m = FrozenSystemPrompt.noteMessage(research.wrapUpNote(spent: meter.run))
+                        messages.append(m)
+                        runMessages.append(m)
+                        await emit(.injected(m))
+                    }
+                } else { await emit(.status(note)); await emit(.finished(.costLimit)); return }
+            }
             // Over the threshold: compact if that shrinks the prompt enough (the planner works it out before
             // asking for a summary); otherwise trim the tool outputs the model has already answered, oldest first, enough
             // to leave room so the next turns don't trim again (each trim changes the history the server has cached).
@@ -896,6 +1001,7 @@ public enum AgentLoop {
                 if trimmed != messages {
                     messages = trimmed
                     changesSinceKept.trimmed = true
+                    changesSinceKeptWorker.trimmed = true
                     trimGate.trimmed(messages, tools: definitions, estimator, budget)
                     seen.removeAll()            // earlier results may be gone now: reading again is legitimate
                 }
@@ -909,10 +1015,31 @@ public enum AgentLoop {
                 delegationDue = false
                 (reply, earlier) = (delegationCall(), [])
             } else {
-                (reply, earlier) = await recoverDroppedCall(await turn(on: nil))
+                // The worker takes this step if the routing policy says so; a forced delegation and a run that went on
+                // past the plan's limit stay where they are.
+                var (choice, routeNote) = (StepRouter.Choice.main, String?.none)
+                if let worker, continuedOn == nil, !delegationDue { (choice, routeNote) = router.choose(after: .of(messages)) }
+                onWorker = false
+                if case .worker(let why) = choice, let worker {
+                    onWorker = true
+                    (reply, earlier) = await recoverDroppedCall(await turn(on: worker.asAlternate, routed: why))
+                } else {
+                    (reply, earlier) = await recoverDroppedCall(await turn(on: continuedOn))
+                }
+                if onWorker, reply.meta?.requestedModel != worker?.model { onWorker = false }   // a lost call went elsewhere
+                if let routeNote, reply.meta != nil { reply = noted(reply, routeNote) }
                 if delegationDue, !Compactor.isOverflowError(reply), reply.meta?.stopReason != .failed { delegationDue = false }
             }
             for m in earlier { await emit(.assistant(m)) }
+            // The ChatGPT plan's limit: the rest of the run goes on the paid fallback, which the user agreed to, and says so.
+            if continuedOn == nil, let f = config.planLimitFallback, reply.meta?.stopReason == .failed,
+               (reply.meta?.error ?? "").contains("subscription_sharing_usage_limit_exceeded") {
+                continuedOn = f
+                await flushCosts()
+                await emit(.status("Your ChatGPT plan's limit for kurtkode is reached: this run goes on with \(f.model), at its price, "
+                                   + "within the run's spending limit. ChatGPT Settings → Usage: \(ChatGPTPlan.manageUsageURL.absoluteString)"))
+                continue
+            }
             // The server said the prompt is too long: compact once and try again.
             let retried = Set(earlier.flatMap { [$0.id] + ($0.meta?.retryRequests ?? []) } + (reply.meta?.retryRequests ?? []))
             if Compactor.isOverflowError(reply), !overflowRetried, config.context != nil {
@@ -961,9 +1088,14 @@ public enum AgentLoop {
             // A plan this run made and left unfinished: ask once whether it's really done (seen: Gemma 4 wrote "the next
             // step is to continue documenting the remaining files" with 5 of 14 left, and the run ended there). The reply
             // stays: it's an answer, just maybe an early one.
+            // The main model ends the turn (`StepRouting.checked`): a worker reply that would end it is set aside, and
+            // the main model takes that step instead, to check the work and finish or go on.
+            let setAside = onWorker && router.mainEndsTurn && nudge == nil && !declined && !paused && !Task.isCancelled
+                && reply.toolCalls.isEmpty && reply.meta?.stopReason ?? .completed == .completed && reply.meta?.finishReason != .length
+            if setAside { reply = noted(reply, "The worker's reply would have ended the turn; the main model takes the step instead.") }
             var todoNudge: String?
             // In Plan mode nothing on the list can be done yet, so it isn't asked about.
-            if nudge == nil, !todoNudged, !declined, !paused, policy.mode != .plan, reply.meta?.stopReason ?? .completed == .completed, !Task.isCancelled,
+            if nudge == nil, !setAside, !todoNudged, !declined, !paused, policy.mode != .plan, reply.meta?.stopReason ?? .completed == .completed, !Task.isCancelled,
                reply.toolCalls.isEmpty, reply.meta?.finishReason != .length {
                 todoNudge = Self.openTodosNudge(runMessages)
                 if let todoNudge { reply = noted(reply, "The run's todo list still had open items; the loop asked once: \"\(todoNudge)\"") }
@@ -972,8 +1104,16 @@ public enum AgentLoop {
             // A reply stopped for repeating itself (a reasoning loop) gets one more try, told what happened, before the
             // run ends: the work so far is fine, only the reply went round in circles.
             let repeating = stop == .repetition && !repetitionNudged && reply.toolCalls.isEmpty
+            // A reply that spent the whole output limit thinking, with no text and no call, is a step not taken, not an
+            // answer (seen: Haiku 5.5 with adaptive thinking on a hard task, a few times a session; the run ended there).
+            // Asked again, twice in a row at most; the cut reply isn't sent back.
+            let thinkingCut = stop == .completed && reply.meta?.finishReason == .length && reply.toolCalls.isEmpty
+                && reply.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && thinkingCutNudges < 2 && !paused
+            if thinkingCut {
+                reply = noted(reply, "The reply spent the whole output limit thinking, with no text or tool call; the loop asked again.")
+            }
             // A reply the loop takes back is stored (it was paid for, and the notes say why) but never sent again.
-            if nudge != nil || repeating { reply.meta?.unsent = true }
+            if nudge != nil || repeating || setAside || thinkingCut { reply.meta?.unsent = true }
             await flushCosts(retried: retried, nudged: nudge == nil ? nil : reply.id)
             await emit(.assistant(reply))
             messages.append(reply)
@@ -981,6 +1121,19 @@ public enum AgentLoop {
             taskRuns.noteCalls(reply.toolCalls)
 
             if stop == .cancelled || Task.isCancelled { await emit(.finished(.cancelled)); return }
+            if thinkingCut {
+                thinkingCutNudges += 1
+                messages.removeLast()
+                await sendNudge("Your last reply used the whole output limit on thinking and was cut off before any text or "
+                    + "tool call. Don't think it all through again: take the next step now, with a tool call, and keep the "
+                    + "thinking short.")
+                continue
+            }
+            if setAside {
+                router.workerWouldFinish()
+                messages.removeLast()
+                continue
+            }
             if repeating {
                 repetitionNudged = true
                 messages.removeLast()
@@ -1005,6 +1158,14 @@ public enum AgentLoop {
                 if let todoNudge {
                     todoNudged = true
                     await sendNudge(todoNudge)
+                    continue
+                }
+                // A research run's report: there, and citing in a form the citation check reads; asked once (seen: Qwen3-Coder
+                // copied the searchers' claim/url/quote lists into the report, with no [n] after any claim).
+                if !researchNudged, let research = config.research, let workspace, !Task.isCancelled,
+                   let note = research.reportNudge(root: workspace.root) {
+                    researchNudged = true
+                    await sendNudge(note)
                     continue
                 }
                 // Plan mode: a plan given as an answer instead of through present_plan (Gemma 4 wrote it out, as the
@@ -1099,6 +1260,7 @@ public enum AgentLoop {
                 return
             }
             emptyNudges = 0
+            thinkingCutNudges = 0
             pausedContinues = 0
 
             var stopAfterCalls = false
@@ -1147,7 +1309,26 @@ public enum AgentLoop {
             }
             enum Slot { case done(ChatMessage, ProgressRelay?), running(Started) }
             var slots: [Slot] = []
-            for call in reply.toolCalls {
+            // Checks after edits (U3a): each distinct command runs after the reply's last call that calls for it, once
+            // an earlier or that call has changed a matching file.
+            let checks = config.hooks?.checks ?? EditChecks()
+            var checkDue: [String: Int] = [:]
+            var checksPending: [(command: String, timeout: Double)] = []
+            if !checks.isEmpty, let workspace, !parallel {
+                for (i, call) in reply.toolCalls.enumerated() {
+                    for c in Self.editedPaths(call, workspace: workspace).flatMap(checks.commands(for:)) { checkDue[c.command] = i }
+                }
+            }
+            for (callIndex, asked) in reply.toolCalls.enumerated() {
+                // A deferred MCP tool's call (mcp_call, or the tool's own name) is handled as a call of that tool from
+                // here on: its rules, hooks, approval and mode check (U6). Its result goes back under the call made.
+                let deferred = MCPCatalog.resolve(asked, offered: tools)
+                var call = asked
+                var tools = tools
+                if case .resolved(let c, let tool)? = deferred {
+                    call = c
+                    tools[c.name] = tool
+                }
                 if Task.isCancelled {
                     for case .running(let r) in slots { r.work.cancel() }
                     await emit(.finished(.cancelled)); return
@@ -1178,6 +1359,12 @@ public enum AgentLoop {
                     output = .error("not run: this turn already returned about \(turnBytes / 1000) KB of tool output, "
                         + "as much as fits in the context. Work in smaller steps: act on what you have (for example, "
                         + "write down what you learned), then make this call again.")
+                } else if config.research?.state.limitReached == true, ResearchRun.stoppedTools.contains(call.name) {
+                    output = .error("not run: this research run reached its spending limit. Write the report now from what you have.")
+                    notes.append("Not run: the research run's spending limit was reached.")
+                } else if case .refused(let why)? = deferred {
+                    output = .error(why)
+                    notes.append("Not run: the mcp_call didn't name a running tool, or its arguments didn't fit the tool's schema.")
                 } else if let tool = tools[call.name], let refusal = policy.modeRefusal(tool) {
                     output = .error(refusal)
                     notes.append(policy.mode == .plan ? "Not run: plan mode." : "Not run: present_plan outside plan mode.")
@@ -1190,6 +1377,8 @@ public enum AgentLoop {
                         + " rules for the files you're changing, which you hadn't seen; they're in the next message. Make the "
                         + "call again following them.")
                     notes.append("Not run: held until the model has seen " + rules.files.joined(separator: ", ") + ".")
+                } else if worker != nil, let handled = router.handle(call.name, onWorker: onWorker, worker: worker?.model ?? "") {
+                    output = handled          // hand_off, hand_back: the loop's own
                 } else if let tool = tools[call.name], let workspace, let shell {
                     let callID = call.id
                     let relay = ProgressRelay { text in await emit(.toolProgress(callID: callID, text: text)) }
@@ -1210,6 +1399,10 @@ public enum AgentLoop {
                     context.imagesDirectory = config.imagesDirectory
                     context.acceptsImages = config.sendImages
                     context.cacheWarmup = warmup
+                    // A tool's own charges (web_search's) count toward the limits, as the run's requests do.
+                    let meter = config.costMeter
+                    context.costs = CostSink(scope: config.costScope ?? CostScope(run: nil, agent: "main"), endpointID: nil,
+                                             emit: { meter?.add($0); await emit(.cost($0)) })
                     // Plan mode's read-only commands run where they can't write (B1), whatever the mode's sandbox.
                     if policy.mode == .plan {
                         context.sandbox = Self.planSandbox(workspace, sandbox)
@@ -1236,21 +1429,23 @@ public enum AgentLoop {
                             actionRepeats = 0
                         }
                         runMode.syncRules(into: &policy)          // rules a subagent's card added since
+                        config.sharedRules?.syncRules(into: &policy)   // and a sibling subagent's, for a subagent
                         let (authorization, record) = await authorize(call, tool: tool, context: context, policy: &policy,
                                                                       config: config, repeats: tool.risk == .read ? 0 : actionRepeats,
                                                                       emit: emit)
                         approval = record
+                        context = Self.context(context, for: record, config: config)
                         switch authorization {
                         case .run where (parallelTasks && call.name == "task") || parallelReads:
-                            await emit(.toolStarted(call))
+                            await emit(.toolStarted(asked))
                             let work = Task { await perform(call, tool: tool, context: context, config: config) }
-                            slots.append(.running(Started(call: call, work: work, start: Date(), key: key, approval: record,
+                            slots.append(.running(Started(call: asked, work: work, start: Date(), key: key, approval: record,
                                                           problems: problems, relay: relay)))
                             relays.removeAll { $0 === relay }
                             continue
                         case .run:
                             start = Date()          // time the tool, not the approval wait
-                            await emit(.toolStarted(call))
+                            await emit(.toolStarted(asked))
                             output = await perform(call, tool: tool, context: context, config: config)
                             if let mode = output.newMode, mode != policy.mode {
                                 output.text += await switchMode(to: mode)
@@ -1281,6 +1476,25 @@ public enum AgentLoop {
                     output = await execute(call, tools: tools, config: config, workspace: workspace)
                 }
 
+                if !checkDue.isEmpty, let workspace {
+                    if !output.isError, !denied, Escalation.editTools.contains(call.name) {
+                        for c in Self.editedPaths(call, workspace: workspace).flatMap(checks.commands(for:))
+                        where !checksPending.contains(where: { $0.command == c.command }) { checksPending.append(c) }
+                    }
+                    let due = checksPending.filter { checkDue[$0.command] == callIndex }
+                    checksPending.removeAll { checkDue[$0.command] == callIndex }
+                    if !due.isEmpty, !Task.isCancelled {
+                        let results = await Self.runEditChecks(due, workspace: workspace, shell: shell, sandbox: sandbox,
+                                                               tally: checkTally, callID: call.id, emit: emit)
+                        output.editChecks = results.map(\.result)
+                        for (r, failedBefore) in results {
+                            if let note = r.note(passedAfterFailure: failedBefore) { output.text += "\n\n" + note }
+                            notes.append((r.failed ? "Check after edit failed: " : "Check after edit passed: ") + r.command
+                                         + (r.stopped == true ? " (stopped after \(EditChecks.maxFailures) failures in a row)" : ""))
+                        }
+                    }
+                }
+
                 if let note = delegationNote(call, output) {
                     output.text += "\n\n" + note
                     notes.append("Suggested the explore subagent after \(readStreak) reads in a row.")
@@ -1292,7 +1506,7 @@ public enum AgentLoop {
                     notes.append("The rules of " + rules.files.joined(separator: ", ") + " were sent after this turn's results.")
                 }
                 turnImages += output.images
-                let result = resultMessage(call, output, start: start, denied: denied, approval: approval,
+                let result = resultMessage(asked, output, start: start, denied: denied, approval: approval,
                                            problems: problems, notes: notes)
                 turnBytes += result.content.utf8.count
                 if parallel {
@@ -1450,6 +1664,12 @@ public enum AgentLoop {
             mustAsk = true
             askReason = askReason ?? "the sandbox's network is off, and this fetch would go around it"
         }
+        // A search sends its query out too.
+        if call.name == WebSearchTool.toolName, context.sandbox?.allowNetwork == false, rule?.action != .allow,
+           !policy.rules.contains(.tool(WebSearchTool.toolName)) {
+            mustAsk = true
+            askReason = askReason ?? "the sandbox's network is off, and this search would go around it"
+        }
         if let danger {
             mustAsk = true
             askReason = "this command \(danger)"
@@ -1460,9 +1680,16 @@ public enum AgentLoop {
         }
         // Plan mode runs read-only commands unasked, unless files are kept from the model that a command could still
         // read: Read deny rules (bash isn't covered by them), or withheld files with no sandbox to block them.
-        let planCommand = policy.mode == .plan && call.name == "bash" && PermissionPolicy.readOnly(args.string("command") ?? "")
-        if planCommand, context.workspace.readDenied != nil
-            || (context.workspace.withheld != nil && (context.sandbox?.unreadable.isEmpty ?? true)) {
+        let readOnlyCommand = call.name == "bash" && PermissionPolicy.readOnly(args.string("command") ?? "")
+        let planCommand = policy.mode == .plan && readOnlyCommand
+        // U0: Ask and Accept Edits run them unasked too, in Plan mode's sandbox (so only where there is one) and clean
+        // shell, with the same exception. Otherwise they're asked about as before, and nothing else changes.
+        let unaskedReadOnly = readOnlyCommand && config.readOnlyWithoutAsking && [.ask, .acceptEdits].contains(policy.mode)
+            && SandboxPolicy.isAvailable
+        let readSandbox = planCommand ? context.sandbox : unaskedReadOnly ? Self.planSandbox(context.workspace, context.sandbox) : nil
+        let hiddenFiles = context.workspace.readDenied != nil
+            || (context.workspace.withheld != nil && (readSandbox?.unreadable.isEmpty ?? true))
+        if planCommand, hiddenFiles {
             mustAsk = true
             askReason = askReason ?? "permission rules or Privacy settings keep some files from the model, and a command could read them"
         }
@@ -1479,13 +1706,30 @@ public enum AgentLoop {
             let rule = policy.rules.first { policy.matches($0, tool: tool, args: args) }
             return (.run, ApprovalRecord(decider: .rule, allowed: true, detail: rule?.displayName))
         }
+        if !mustAsk, unaskedReadOnly, !hiddenFiles {
+            return (.run, ApprovalRecord(decider: .mode, allowed: true, detail: ApprovalRecord.readOnlyDetail))
+        }
+        // Tests, and with the opt-in any command, run unasked in the sandbox Full Auto would use, unless files are kept
+        // from the model that it couldn't keep a command from reading.
+        if !mustAsk, call.name == "bash", [.ask, .acceptEdits].contains(policy.mode), let command = args.string("command"),
+           let work = Self.workSandbox(context, config),
+           context.workspace.readDenied == nil, context.workspace.withheld == nil || !work.unreadable.isEmpty {
+            if config.testsWithoutAsking, TestRunners.isTestLine(command, configured: config.testSuite) {
+                return (.run, ApprovalRecord(decider: .mode, allowed: true, detail: ApprovalRecord.sandboxedTestsDetail))
+            }
+            if config.sandboxedWithoutAsking, SandboxedCommands.allowed(command) {
+                return (.run, ApprovalRecord(decider: .mode, allowed: true, detail: ApprovalRecord.sandboxedDetail))
+            }
+        }
         if policy.mode == .plan, call.name == "bash", !(planCommand && mustAsk) {
             return (.result(.error("plan mode runs only commands that read (git log, diff, show, blame, status; ls, cat, "
                 + "head, grep, rg, find, wc, sed -n; --version), with no output to files. Put running this in the plan instead"
                 + (config.presentPlan != nil ? ", and present the plan with present_plan when it's ready." : "."))),
                     ApprovalRecord(decider: .refused, allowed: false, detail: "plan mode: not read-only"))
         }
-        if policy.mode == .plan, !(planCommand && mustAsk) {
+        // An MCP tool that says it only reads is offered in plan mode (`PermissionPolicy.offered`); being the server's
+        // word, it asks rather than being refused.
+        if policy.mode == .plan, !(planCommand && mustAsk), (tool as? MCPTool)?.readOnly != true {
             return (.result(.error("\(call.name) isn't available in plan mode (read-only). Describe the change instead.")),
                     ApprovalRecord(decider: .refused, allowed: false, detail: "plan mode"))
         }
@@ -1510,9 +1754,13 @@ public enum AgentLoop {
             Task { _ = await hooks.notification("kurtkode needs your approval: " + summary) }
         }
         // No "always allow" for a dangerous command or a repeat: each one is asked about.
+        let offerAlways = danger == nil && repeats < 3
+        let suggested = offerAlways ? PermissionPolicy.suggestedRule(tool, args) : nil
         let request = ApprovalRequest(call: call, summary: tool.summary(args), risk: tool.risk, preview: preview,
-                                      suggestedRule: danger == nil && repeats < 3 ? PermissionPolicy.suggestedRule(tool, args) : nil,
-                                      reason: askReason)
+                                      suggestedRule: suggested,
+                                      reason: askReason,
+                                      broaderRule: offerAlways ? PermissionPolicy.broaderRule(tool, args) : nil,
+                                      saveScope: suggested.flatMap { r in config.ruleSaver.flatMap { $0.canSave(r) ? $0.scope : nil } })
         let asked = Date()
         let answer = await approve(request)
         let waited = Date().timeIntervalSince(asked)
@@ -1524,6 +1772,22 @@ public enum AgentLoop {
             policy.rules.append(rule)
             await emit(.ruleAdded(rule))
             return (.run, ApprovalRecord(decider: .user, allowed: true, waited: waited, detail: "always allow \(rule.displayName)"))
+        case .allowAndSave(let rule):
+            // It holds for this session whatever happens to the file.
+            policy.rules.append(rule)
+            await emit(.ruleAdded(rule))
+            var detail = "always allow \(rule.displayName)"
+            if let saver = config.ruleSaver {
+                do {
+                    let text = try saver.save(rule)
+                    detail += ", saved as \(text) in \(saver.fileName)"
+                    await emit(.status("Saved \(text) to \(saver.fileName): later sessions won't ask about \(rule.displayName)."))
+                } catch {
+                    detail += " (not saved: \(error.localizedDescription))"
+                    await emit(.status("Couldn't save the rule: \(error.localizedDescription). It holds for this session."))
+                }
+            }
+            return (.run, ApprovalRecord(decider: .user, allowed: true, waited: waited, detail: detail))
         case .deny(let feedback):
             if let feedback, !feedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return (.denied(ToolOutput(text: "The user denied this \(call.name) call and said: \(feedback)", isError: true),
@@ -1566,7 +1830,47 @@ public enum AgentLoop {
         info.subagentRun = output.subagentRun
         info.argumentProblems = problems.isEmpty ? nil : problems
         info.notes = notes.isEmpty ? nil : notes
+        info.checks = output.editChecks
         return ChatMessage(role: .tool, content: output.text, toolCallID: call.id, toolResult: info)
+    }
+
+    /// The files an edit call names, as the project names them (absolute outside it).
+    static func editedPaths(_ call: ToolCall, workspace: Workspace) -> [String] {
+        guard Escalation.editTools.contains(call.name) else { return [] }
+        return NestedInstructions.paths(call).map { p in (try? workspace.resolve(p)).map(workspace.relative) ?? p }
+    }
+
+    /// Runs checks after edits (`EditChecks`) from the project's root in a copy of the session's shell (a model's `cd`
+    /// doesn't move them, and theirs don't carry over), in the run's sandbox, while the edit's call (`callID`) still shows
+    /// as running, without asking: the user's own checks
+    /// are trusted and a project's were approved with its hooks. A check stopped after repeated failures is skipped.
+    static func runEditChecks(_ checks: [(command: String, timeout: Double)], workspace: Workspace, shell: ShellState?,
+                              sandbox: SandboxPolicy?, tally: EditCheckTally, callID: String,
+                              emit: @escaping @Sendable (AgentEvent) async -> Void) async -> [(result: EditCheckResult, failedBefore: Bool)] {
+        var out: [(result: EditCheckResult, failedBefore: Bool)] = []
+        for c in checks where !tally.isStopped(c.command) {
+            if Task.isCancelled { break }
+            // Shown as the edit's own progress while it runs, not as a note that would outlast it.
+            await emit(.toolProgress(callID: callID, text: "Checking: \(c.command)\n"))
+            let copy = ShellState(cwd: workspace.root, exported: shell?.exported ?? [:], unset: shell?.unset ?? [],
+                                  sandboxed: shell?.sandboxed ?? [])
+            var context = ToolContext(workspace: workspace, maxOutputBytes: EditChecks.outputBytes * 4, shell: copy)
+            context.sandbox = sandbox
+            let started = Date()
+            let args = ToolArguments(["command": .string(c.command), "timeout": .number(c.timeout.rounded(.up))])
+            let o: ToolOutput
+            do { o = try await BashTool().run(args, context: context) } catch { o = .error(error.localizedDescription) }
+            let timedOut = o.isError && o.text.contains("Timed out after")
+            var r = EditCheckResult(command: c.command, exitCode: o.exitCode, timedOut: timedOut ? true : nil,
+                                    duration: Date().timeIntervalSince(started))
+            let counted = tally.count(c.command, failed: r.failed)
+            if r.failed {
+                r.output = EditChecks.trim(o.display ?? o.text)
+                if counted.stops { r.stopped = true }
+            }
+            out.append((r, counted.failedBefore))
+        }
+        return out
     }
 
     static func execute(_ call: ToolCall, tools: [String: any Tool], config: AgentConfig, workspace: Workspace?) async -> ToolOutput {
@@ -1691,7 +1995,9 @@ public enum AgentLoop {
         context.callID = callID
         context.reads = config.reads
         var policy = config.policy
-        switch await authorize(call, tool: bash, context: context, policy: &policy, config: config, emit: emit).0 {
+        let (authorization, record) = await authorize(call, tool: bash, context: context, policy: &policy, config: config, emit: emit)
+        context = Self.context(context, for: record, config: config)
+        switch authorization {
         case .run: return (true, await perform(call, tool: bash, context: context, config: config))
         case .result(let o), .denied(let o, _): return (false, o)
         }
@@ -1724,6 +2030,36 @@ public enum AgentLoop {
 
     /// The sandbox for Plan mode's commands: the mode's own (network, extra folders) or a default one, with the project
     /// and every extra folder read-only; only temp directories are writable.
+    /// Where a command that ran unasked because it only reads (U0) runs: Plan mode's sandbox and a clean shell, so
+    /// `readOnly` isn't the only guard (an exported `PAGER` or `GIT_EXTERNAL_DIFF` would make `git diff` run a program).
+    /// The sandbox a command runs in when it runs unasked outside Full Auto (tests; any command with the opt-in): the
+    /// mode's own when it has one, else the one Full Auto would use, with the files withheld from a remote model
+    /// unreadable. Nil when there is neither (sandbox-exec missing, or Settings say never), and the command is asked about.
+    static func workSandbox(_ context: ToolContext, _ config: AgentConfig) -> SandboxPolicy? {
+        guard SandboxPolicy.isAvailable, var s = context.sandbox ?? config.sandboxFor?(.fullAuto) else { return nil }
+        for p in context.workspace.withheld?.patterns ?? [] where !s.unreadable.contains(p) { s.unreadable.append(p) }
+        return s
+    }
+
+    /// `context` for a call `record` says ran unasked: Plan mode's sandbox for a read-only command, Full Auto's for a
+    /// sandboxed one.
+    static func context(_ context: ToolContext, for record: ApprovalRecord?, config: AgentConfig) -> ToolContext {
+        if record?.ranReadOnly == true { return readOnlyContext(context) }
+        if record?.ranSandboxed == true, let s = workSandbox(context, config) {
+            var c = context
+            c.sandbox = s
+            return c
+        }
+        return context
+    }
+
+    static func readOnlyContext(_ context: ToolContext) -> ToolContext {
+        var c = context
+        c.sandbox = planSandbox(context.workspace, context.sandbox)
+        c.cleanShell = true
+        return c
+    }
+
     static func planSandbox(_ workspace: Workspace, _ base: SandboxPolicy?) -> SandboxPolicy? {
         guard SandboxPolicy.isAvailable else { return base }
         var s = base ?? SandboxPolicy()
@@ -1836,7 +2172,7 @@ public enum AgentLoop {
     }
 
     static func isContinuation(_ m: ChatMessage) -> Bool {
-        m.role == .user && m.content == Compactor.continuationText
+        m.role == .user && (m.content == Compactor.continuationText || m.content.hasPrefix(Compactor.handoffLead))
     }
 
     /// Messages as they go to the model. Assistant turns with no text and no calls (failed turns) are
